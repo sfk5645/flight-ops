@@ -61,6 +61,8 @@ DAILY_RULES: dict[str, int] = {
     "silver/dest_history/": 3,
     "silver/inflight_predictions/": 4,
     "silver/inflight_predictions_daily/": 30,
+    "silver/inflight_shadow/": 4,
+    "silver/inflight_shadow_daily/": 30,
     "gold/inflight_live_scores/": 90,
 }
 

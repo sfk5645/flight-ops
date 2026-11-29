@@ -96,6 +96,6 @@ def test_grade_day_writes_the_daily_file_and_scores(lake: LakeStorage) -> None:
     lake.write_parquet(tracked_flights_key(DAY - timedelta(days=1)),
                        pa.Table.from_pylist([tracked("a1", 34)]))  # fmt: skip
     scores, outcomes = grade_day(lake, DAY)
-    assert outcomes.to_dict() == {"graded": 1}
+    assert outcomes["champion"].to_dict() == {"graded": 1}
     assert lake.exists(scores_key(DAY))
     assert scores.iloc[0]["mae"] == pytest.approx(0.0)

@@ -9,7 +9,9 @@ Runs right after each 5-minute OpenSky snapshot (same workflow). One run:
    training by flows/check_inflight_parity.py);
 4. loads the `champion` version from the registry (live/champion.py) and predicts minutes to
    landing (P10, P50, P90);
-5. writes silver/inflight_predictions/date=D/<snapshot time>.parquet.
+5. writes silver/inflight_predictions/date=D/<snapshot time>.parquet;
+6. in shadow mode (a `challenger` alias on a version other than the champion), scores the
+   same planes with the challenger into silver/inflight_shadow (graded daily, never shown).
 
 Re-running for the same snapshot rewrites the same file. Planes whose usual destination isn't
 known (or isn't a BTS airport) get no prediction, as in training.
@@ -19,6 +21,7 @@ import argparse
 import logging
 import time
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pandas as pd
 import pyarrow as pa
@@ -30,7 +33,7 @@ from flightops.features.inflight import (
     live_features,
     window_start,
 )
-from flightops.live.champion import load_champion
+from flightops.live.champion import challenger_version, load_champion, load_version
 from flightops.live.window import latest_snapshot, window_positions
 from flightops.models.delay.inflight import CATEGORICAL, FEATURES
 from flightops.models.registry import INFLIGHT, signature_example
@@ -39,6 +42,8 @@ from flightops.storage import LakeStorage, lake_key
 log = logging.getLogger(__name__)
 
 DATASET = "inflight_predictions"
+# The challenger's predictions in shadow mode: same format, never shown, graded alongside.
+SHADOW = "inflight_shadow"
 # Raw snapshots last 3 days; if the daily job stops, the window can't reach back further.
 MAX_WINDOW = timedelta(hours=66)
 
@@ -46,10 +51,28 @@ IDENTITY = ["icao24", "first_air_time", "position_time", "callsign", "carrier", 
             "origin", "dest", "latitude", "longitude", "altitude_m", "speed_ms"]  # fmt: skip
 
 
-def predictions_key(snapshot: datetime) -> str:
+def predictions_key(snapshot: datetime, dataset: str = DATASET) -> str:
     return lake_key(
-        "silver", DATASET, f"{int(snapshot.timestamp())}.parquet", date=snapshot.date().isoformat()
+        "silver", dataset, f"{int(snapshot.timestamp())}.parquet", date=snapshot.date().isoformat()
     )
+
+
+def prediction_table(
+    model: Any, features: pd.DataFrame, snapshot: datetime, version: str
+) -> pa.Table:
+    """One row per plane: who and where it is, minutes to landing and landing times."""
+    # inputs exactly as the logged signature expects them (text categories, float numbers)
+    inputs = signature_example(features[FEATURES], CATEGORICAL)
+    minutes = (
+        model.predict(inputs) if len(features) else pd.DataFrame(columns=["p10", "p50", "p90"])
+    )
+    out = features[IDENTITY].copy()
+    out.insert(0, "predicted_at", snapshot)
+    for q in ("p10", "p50", "p90"):
+        out[f"minutes_{q}"] = minutes[q].to_numpy(dtype="float32")
+        out[f"landing_{q}"] = out["position_time"] + pd.to_timedelta(minutes[q].to_numpy(), "min")
+    out["model_version"] = version
+    return pa.Table.from_pandas(out, preserve_index=False)
 
 
 def predict(lake: LakeStorage, now: datetime) -> pa.Table:
@@ -73,19 +96,15 @@ def predict(lake: LakeStorage, now: datetime) -> pa.Table:
     built = time.monotonic()
 
     model, version = load_champion(lake, INFLIGHT)
-    # inputs exactly as the logged signature expects them (text categories, float numbers)
-    inputs = signature_example(features[FEATURES], CATEGORICAL)
-    minutes = (
-        model.predict(inputs) if len(features) else pd.DataFrame(columns=["p10", "p50", "p90"])
-    )
-    out = features[IDENTITY].copy()
-    out.insert(0, "predicted_at", snapshot)
-    for q in ("p10", "p50", "p90"):
-        out[f"minutes_{q}"] = minutes[q].to_numpy(dtype="float32")
-        out[f"landing_{q}"] = out["position_time"] + pd.to_timedelta(minutes[q].to_numpy(), "min")
-    out["model_version"] = version
-    table = pa.Table.from_pandas(out, preserve_index=False)
+    table = prediction_table(model, features, snapshot, version)
     lake.write_parquet(predictions_key(snapshot), table, overwrite=True)
+
+    shadow = challenger_version(INFLIGHT)
+    if shadow:
+        challenger = load_version(lake, INFLIGHT, shadow)
+        shadow_table = prediction_table(challenger, features, snapshot, shadow)
+        lake.write_parquet(predictions_key(snapshot, SHADOW), shadow_table, overwrite=True)
+        log.info("shadow mode: challenger v%s scored the same %d planes", shadow, len(features))
 
     log.info(
         "%s: %d planes predicted with %s v%s from %d snapshot rows (%s to %s); read %.0f s,"

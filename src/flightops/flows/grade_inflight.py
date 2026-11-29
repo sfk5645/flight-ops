@@ -24,19 +24,22 @@ def main() -> None:
     day = args.date or datetime.now(UTC).date() - timedelta(days=1)
 
     scores, outcomes = grade_day(LakeStorage.from_settings(), day)
-    total = int(outcomes.sum())
-    print(f"## Live in-flight scores, {day} (model {scores['model_version'].iloc[0]})\n")
-    print(", ".join(f"{name} {n} ({n / total:.1%})" for name, n in outcomes.items()), "\n")
-    print(
-        "| slice | moments | P50 error (min) | within 5 min | in P10-P90 | range width | pinball |"
-    )
-    print("|---|---|---|---|---|---|---|")
-    for row in scores.itertuples():
-        name = "all" if row.slice == "all" else f"{row.slice} {row.value}"
+    for role, counts in outcomes.items():
+        part = scores[scores["role"] == role]
+        total = int(counts.sum())
+        print(f"\n## Live in-flight scores, {day}: {role} v{part['model_version'].iloc[0]}\n")
+        print(", ".join(f"{name} {n} ({n / total:.1%})" for name, n in counts.items()), "\n")
         print(
-            f"| {name} | {row.moments} | {row.mae:.2f} | {row.within_5:.1%} | {row.coverage:.1%}"
-            f" | {row.width:.1f} | {row.pinball:.3f} |"
+            "| slice | moments | P50 error (min) | within 5 min | in P10-P90 | range width"
+            " | pinball |"
         )
+        print("|---|---|---|---|---|---|---|")
+        for row in part.itertuples():
+            name = "all" if row.slice == "all" else f"{row.slice} {row.value}"
+            print(
+                f"| {name} | {row.moments} | {row.mae:.2f} | {row.within_5:.1%}"
+                f" | {row.coverage:.1%} | {row.width:.1f} | {row.pinball:.3f} |"
+            )
 
 
 if __name__ == "__main__":

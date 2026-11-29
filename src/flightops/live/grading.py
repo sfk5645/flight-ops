@@ -11,9 +11,11 @@ flights exist.
 
 Outputs:
 - silver/inflight_predictions_daily/date=D: the day's predictions in one file with the answer
-  attached (kept 30 days, for shadow mode and looking into bad days);
+  attached (kept 30 days, for shadow mode and looking into bad days); the challenger's, in
+  shadow mode, in silver/inflight_shadow_daily;
 - gold/inflight_live_scores/date=D: the scores, overall and by minutes to landing and by
-  whether the destination guess was right (kept 90 days; the monitoring dashboard reads it).
+  whether the destination guess was right, per role (kept 90 days; the monitoring dashboard
+  reads it).
 
 The same plane is often predicted from the same position by more than one run (its position
 hadn't been updated yet); only the first prediction from each position counts.
@@ -31,17 +33,20 @@ from flightops.models.delay.metrics import score
 from flightops.storage import LakeStorage, lake_key
 from flightops.tracking.daily import tracked_flights_key
 
-RUNS = "inflight_predictions"
-DAILY = "inflight_predictions_daily"
 SCORES = "inflight_live_scores"
+# role -> (per-run predictions, graded daily file). The challenger only exists in shadow mode.
+ROLES = {
+    "champion": ("inflight_predictions", "inflight_predictions_daily"),
+    "challenger": ("inflight_shadow", "inflight_shadow_daily"),
+}
 
 # What the daily file keeps (position details and landing times can be rebuilt from these).
 KEPT = ["predicted_at", "icao24", "first_air_time", "position_time", "carrier", "origin", "dest",
         "minutes_p10", "minutes_p50", "minutes_p90", "model_version"]  # fmt: skip
 
 
-def daily_key(day: date) -> str:
-    return lake_key("silver", DAILY, date=day.isoformat())
+def daily_key(day: date, role: str = "champion") -> str:
+    return lake_key("silver", ROLES[role][1], date=day.isoformat())
 
 
 def scores_key(day: date) -> str:
@@ -105,21 +110,28 @@ def score_rows(graded: pd.DataFrame, day: date) -> pd.DataFrame:
     return table
 
 
-def grade_day(lake: LakeStorage, day: date) -> tuple[pd.DataFrame, pd.Series]:
-    """Grade `day`'s predictions; returns (scores, how many moments had each outcome)."""
-    runs = lake.list_keys(f"silver/{RUNS}/date={day.isoformat()}/")
-    if not runs:
-        raise FileNotFoundError(f"no live predictions on {day}")
-    predictions = lake.read_parquet_many(runs, columns=KEPT)
+def grade_day(lake: LakeStorage, day: date) -> tuple[pd.DataFrame, dict[str, pd.Series]]:
+    """Grade `day`'s predictions of the champion and, in shadow mode, the challenger.
+    Returns (scores with a `role` column, how many moments had each outcome per role)."""
     flight_keys = [tracked_flights_key(d) for d in (day - timedelta(days=1), day)]
     flights = lake.read_parquet_many(
         [k for k in flight_keys if lake.exists(k)],
         columns=["icao24", "first_air_time", "dest", "dest_how", "landing_time"],
     )
-    graded = attach_landings(predictions, flights)
-    lake.write_parquet(daily_key(day), graded, overwrite=True)
-
-    frame = graded.to_pandas()
-    scores = score_rows(frame, day)
-    lake.write_parquet(scores_key(day), pa.Table.from_pandas(scores), overwrite=True)
-    return scores, frame["outcome"].value_counts()
+    all_scores, outcomes = [], {}
+    for role, (runs_dataset, _) in ROLES.items():
+        runs = lake.list_keys(f"silver/{runs_dataset}/date={day.isoformat()}/")
+        if not runs:
+            if role == "champion":
+                raise FileNotFoundError(f"no live predictions on {day}")
+            continue
+        graded = attach_landings(lake.read_parquet_many(runs, columns=KEPT), flights)
+        lake.write_parquet(daily_key(day, role), graded, overwrite=True)
+        frame = graded.to_pandas()
+        scores = score_rows(frame, day)
+        scores.insert(1, "role", role)
+        all_scores.append(scores)
+        outcomes[role] = frame["outcome"].value_counts()
+    combined = pd.concat(all_scores, ignore_index=True)
+    lake.write_parquet(scores_key(day), pa.Table.from_pandas(combined), overwrite=True)
+    return combined, outcomes

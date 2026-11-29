@@ -3,8 +3,8 @@ name: daily
 # Started once a day at ~20:00 UTC by an external timer (cron-job.org) calling the
 # workflow_dispatch API (setup in docs/setup.md). By then every flight that took off the
 # previous UTC day has landed. Turns yesterday's snapshots into silver/tracked_flights, grades
-# yesterday's live landing predictions against them, then deletes data past its retention
-# window. Every step is safe to re-run.
+# yesterday's live landing predictions against them, checks shadow mode, then deletes data
+# past its retention window. Every step is safe to re-run.
 on:
   workflow_dispatch:
     inputs:
@@ -28,6 +28,7 @@ jobs:
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      HAS_MLFLOW: ${{ secrets.MLFLOW_TRACKING_URI != '' }}
     steps:
       - uses: actions/checkout@v6
 
@@ -49,6 +50,15 @@ jobs:
         env:
           DAY: ${{ inputs.date }}
         run: uv run python -m flightops.flows.grade_inflight ${DAY:+--date "$DAY"}
+
+      - name: Check the in-flight challenger's shadow mode
+        if: env.HAS_MLFLOW == 'true'
+        continue-on-error: true
+        env:
+          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+          MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
+          MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+        run: uv run python -m flightops.flows.shadow_check
 
       - name: Delete data past its retention window
         run: uv run python -m flightops.flows.prune_lake
