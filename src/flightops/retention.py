@@ -53,6 +53,12 @@ DAILY_RULES: dict[str, int] = {
     "silver/adsblol_tracked_flights/": 90,
     "silver/adsblol_track_points/": 90,
     "gold/inflight_training_set/": 90,
+    # live in-flight scoring (flows/predict_live.py): hourly bundles of snapshots cover the
+    # longest window a run reads (~2.5 days); the cached destination history is rebuilt daily;
+    # per-run predictions until the grading step compacts them
+    "bronze/opensky_hourly/": 4,
+    "silver/dest_history/": 3,
+    "silver/inflight_predictions/": 3,
 }
 
 _MONTH = re.compile(r"/year=(\d{4})/month=(\d{1,2})/[^/]+$")

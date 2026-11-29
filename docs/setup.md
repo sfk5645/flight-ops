@@ -109,3 +109,21 @@ The `backfill` workflow turns past days of adsb.lol history into
 hand: Actions tab → **backfill** → **Run workflow**, enter the first and last UTC day. adsb.lol
 must already have published the day after the last one (usually a day later). Each day's ~4 GB
 archive is streamed on GitHub's machine and nothing is stored but the results.
+
+## Phase 5: live landing predictions
+
+The `opensky-snapshot` workflow also predicts landing times for every tracked plane in the air
+(`flows/predict_live.py`). It needs to read the model registry on DagsHub, so add three
+repository secrets (GitHub repo → **Settings** → **Secrets and variables** → **Actions** →
+**New repository secret**), with the same values as in your local `.env`:
+
+| Name | Value |
+|---|---|
+| `MLFLOW_TRACKING_URI` | `https://dagshub.com/<user>/flight-ops.mlflow` |
+| `MLFLOW_TRACKING_USERNAME` | your DagsHub username |
+| `MLFLOW_TRACKING_PASSWORD` | your DagsHub token |
+
+Until they exist the prediction step is skipped (snapshots are still stored). Predictions land in
+`silver/inflight_predictions/date=D/<snapshot time>.parquet`. Each model version is copied once
+from DagsHub into R2 (`models/`), so runs don't download it every 5 minutes; releasing or rolling
+back a model is moving the `champion` alias on DagsHub.

@@ -6,6 +6,10 @@ name: opensky-snapshot
 on:
   workflow_dispatch:
 
+# After storing the snapshot it predicts landing times for every tracked plane in the air
+# (flows/predict_live.py, ~30 s). That step runs only once the MLflow secrets exist, and a
+# failure there never loses the snapshot (it is already stored).
+
 # If a run is still going when the next one starts, the new one waits, so runs never overlap.
 concurrency:
   group: opensky-snapshot
@@ -17,7 +21,9 @@ permissions:
 jobs:
   snapshot:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
+    env:
+      HAS_MLFLOW: ${{ secrets.MLFLOW_TRACKING_URI != '' }}
     steps:
       - uses: actions/checkout@v6
 
@@ -36,3 +42,15 @@ jobs:
           OPENSKY_CLIENT_ID: ${{ secrets.OPENSKY_CLIENT_ID }}
           OPENSKY_CLIENT_SECRET: ${{ secrets.OPENSKY_CLIENT_SECRET }}
         run: uv run python -m flightops.flows.opensky_snapshot
+
+      - name: Predict landing times for planes in the air
+        if: env.HAS_MLFLOW == 'true'
+        continue-on-error: true
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+          MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
+          MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+        run: uv run python -m flightops.flows.predict_live

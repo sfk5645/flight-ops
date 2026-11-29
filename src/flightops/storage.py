@@ -84,6 +84,13 @@ class LakeStorage:
             tables = list(pool.map(lambda key: self.read_parquet(key, columns), keys))
         return pa.concat_tables(tables)
 
+    def write_bytes(self, key: str, data: bytes) -> None:
+        """Store any file as is (e.g. a model archive), replacing what was there."""
+        self._client.put_object(Bucket=self.bucket, Key=key, Body=data)
+
+    def read_bytes(self, key: str) -> bytes:
+        return self._client.get_object(Bucket=self.bucket, Key=key)["Body"].read()
+
     def exists(self, key: str) -> bool:
         try:
             self._client.head_object(Bucket=self.bucket, Key=key)

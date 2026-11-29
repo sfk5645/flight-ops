@@ -222,6 +222,26 @@ def load_history(lake: LakeStorage, latest_day: date) -> pa.Table:
     return lake.read_parquet_many(keys, columns=HISTORY_COLUMNS)
 
 
+def history_key(latest_day: date) -> str:
+    return lake_key("silver", "dest_history", date=latest_day.isoformat())
+
+
+def cached_history(lake: LakeStorage, latest_day: date) -> pa.Table:
+    """load_history, landed flights only, saved once per latest_day: 8 days of tracked flights
+    are ~100 MB to read, their landed rows in these columns ~10 MB."""
+    key = history_key(latest_day)
+    if lake.exists(key):
+        return lake.read_parquet(key)
+    history = load_history(lake, latest_day)
+    con = connect()
+    con.register("history", history)
+    landed = con.sql(
+        f"select * from history where dest_how in {LANDED} and landing_time is not null"
+    ).to_arrow_table()
+    lake.write_parquet(key, landed, overwrite=True)
+    return landed
+
+
 def current_moments(positions: pa.Table, flights: pa.Table) -> pa.Table:
     """The newest position of every plane still flying, with its flight's identity."""
     con = connect()
