@@ -33,11 +33,13 @@ from flightops.features.inflight import (
     live_features,
     window_start,
 )
+from flightops.features.predep import LEG_COLUMNS, LIVE_LEGS_KEY
 from flightops.live.champion import challenger_version, load_champion, load_version
 from flightops.live.window import latest_snapshot, window_positions
 from flightops.models.delay.inflight import CATEGORICAL, FEATURES
 from flightops.models.registry import INFLIGHT, signature_example
 from flightops.storage import LakeStorage, lake_key
+from flightops.tracking.daily import track_flights
 
 log = logging.getLogger(__name__)
 
@@ -92,7 +94,11 @@ def predict(lake: LakeStorage, now: datetime) -> pa.Table:
     reference = Reference.load(lake)
     history = cached_history(lake, latest_day)
     loaded = time.monotonic()
-    features = live_features(positions, history, reference, latest_day).to_pandas()
+    flights = track_flights(positions, reference.airports, reference.airlines)
+    # every leg seen so far, for pre-departure lookups (features/predep.py): saves them redoing
+    # the tracking, which needs this same ~2-day window
+    lake.write_parquet(LIVE_LEGS_KEY, flights.select(LEG_COLUMNS), overwrite=True)
+    features = live_features(positions, history, reference, latest_day, flights).to_pandas()
     built = time.monotonic()
 
     model, version = load_champion(lake, INFLIGHT)

@@ -62,6 +62,9 @@ DAILY_RULES: dict[str, int] = {
     "silver/inflight_predictions/": 4,
     "silver/inflight_predictions_daily/": 30,
     "silver/inflight_shadow/": 4,
+    # pre-departure lookups (features/predep.py): caches rebuilt per tracked day
+    "silver/recent_legs/": 3,
+    "silver/traffic_normal/": 3,
     # live airport weather (aviationweather.gov, flows/live_weather.py): ~1 MB a day
     "bronze/awc_metar/": 90,
     "silver/airport_weather_live/": 90,

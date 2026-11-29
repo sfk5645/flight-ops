@@ -264,11 +264,17 @@ def build_features(
 
 
 def live_features(
-    positions: pa.Table, stored_history: pa.Table, reference: Reference, latest_day: date
+    positions: pa.Table,
+    stored_history: pa.Table,
+    reference: Reference,
+    latest_day: date,
+    flights: pa.Table | None = None,
 ) -> pa.Table:
     """Everything above in one call. `positions` must start at window_start(latest_day);
-    `stored_history` is load_history(lake, latest_day)."""
-    flights = track_flights(positions, reference.airports, reference.airlines)
+    `stored_history` is load_history(lake, latest_day); `flights` is
+    track_flights(positions, ...) if the caller already has it."""
+    if flights is None:
+        flights = track_flights(positions, reference.airports, reference.airlines)
     con = connect()
     con.register("stored", stored_history)
     con.register("flights", flights)
