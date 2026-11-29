@@ -26,6 +26,8 @@ vars:
   training_set_location: ""      # empty = gold/training_set in the lake; experiments with
                                  # another lead write a local copy instead, e.g.
                                  # --vars '{prediction_lead_min: 60, training_set_location: /path}'
+  inflight_training_set_location: ""  # same for gold/inflight_training_set (used by
+                                      # flows/check_inflight_parity.py)
 
 models:
   flightops:

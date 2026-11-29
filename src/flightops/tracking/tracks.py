@@ -24,10 +24,10 @@ from flightops.tracking.segments import clean_positions
 EVERY_MIN = 15
 USABLE_DEST = ("seen", "inferred")
 
-_POINTS = """
-select
-    f.icao24,
-    f.first_air_time,
+# How a position is stored, from a `smoothed` row `s` (segments.clean_positions). Live scoring
+# (flightops.features.inflight) uses the same list, so a live moment has exactly the values a
+# training moment would.
+POINT_COLUMNS = """
     s.t as position_time,
     s.latitude::float as latitude,
     s.longitude::float as longitude,
@@ -35,14 +35,21 @@ select
     round(s.speed_ms, 1)::float as speed_ms,
     round(s.vertical_rate_ms, 1)::float as vertical_rate_ms,
     round(s.track_deg)::float as track_deg
+"""
+
+_POINTS = f"""
+select
+    f.icao24,
+    f.first_air_time,
+    {POINT_COLUMNS}
 from flights f
 join smoothed s
     on s.icao24 = f.icao24
     and s.airborne
     and s.t between f.first_air_time and f.last_air_time
-where f.dest_how in {usable} and f.landing_time is not null
+where f.dest_how in {{usable}} and f.landing_time is not null
 qualify row_number() over (
-    partition by f.icao24, f.first_air_time, floor(epoch(s.t - f.first_air_time) / {every_s})
+    partition by f.icao24, f.first_air_time, floor(epoch(s.t - f.first_air_time) / {{every_s}})
     order by s.t
 ) = 1
 order by f.icao24, f.first_air_time, s.t

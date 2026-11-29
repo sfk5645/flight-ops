@@ -64,11 +64,17 @@ def _snapshot_time(key: str) -> int:
     return int(key.rsplit("/", 1)[1].removesuffix(".parquet"))
 
 
+def track_flights(positions: pa.Table, airports: pa.Table, airlines: pa.Table) -> pa.Table:
+    """Every leg in a set of snapshots, with airports, times and flight numbers. The daily job
+    and live scoring both use this, so a flight looks the same to both."""
+    return add_flight_numbers(match_airports(split_legs(positions), airports), airlines)
+
+
 def build_tracked_flights(
     positions: pa.Table, airports: pa.Table, airlines: pa.Table, day: date
 ) -> pa.Table:
     """Legs with airports, times and flight numbers for the flights that took off on `day`."""
-    flights = add_flight_numbers(match_airports(split_legs(positions), airports), airlines)
+    flights = track_flights(positions, airports, airlines)
     start, end = start_of(day), start_of(day + timedelta(days=1))
     took_off = flights.column("first_air_time")
     keep = pc.and_(pc.greater_equal(took_off, start), pc.less(took_off, end))

@@ -175,6 +175,16 @@ models:
                 values: [0, 1, 2, 3]
                 quote: false
 
+  - name: route_air_time_monthly
+    description: >
+      BTS air time per route and month (flights with an air time, and their total minutes).
+      Shared by inflight_training_set and live in-flight scoring, so both use the same usual
+      air time. One file.
+    data_tests:
+      - unique:
+          arguments:
+            column_name: "origin || '-' || dest || '|' || month_index"
+
   - name: inflight_training_set
     description: >
       In-flight model training rows: one per track point (every 15 minutes along a flight) of

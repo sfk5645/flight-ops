@@ -1,6 +1,6 @@
 {{
     config(
-        location=var('lake') ~ '/gold/inflight_training_set',
+        location=var('inflight_training_set_location') or var('lake') ~ '/gold/inflight_training_set',
         options={'partition_by': 'date', 'overwrite_or_ignore': true},
     )
 }}
@@ -28,6 +28,10 @@
 --                         feed; and planes airborne towards it (by expected destination) in the
 --                         last whole 15 minutes before the moment
 -- tests/inflight_training_set_is_point_in_time.sql recomputes a sample from scratch.
+--
+-- Live scoring computes the same inputs in flightops/features/inflight.py (same rules, written
+-- again in Python's SQL); flows/check_inflight_parity.py compares the two on real data. Change
+-- one, change the other.
 with flights as (
     select * from {{ ref('stg_tracked_flights') }}
     where callsign is not null and origin is not null
@@ -71,11 +75,7 @@ dest_guess as (
 ),
 
 air_time_monthly as (
-    select origin, dest, year * 12 + month - 1 as month_index,
-        count(air_time_min) as n, sum(air_time_min) as total
-    from {{ ref('fct_flights_hist') }}
-    where air_time_min is not null
-    group by all
+    select * from {{ ref('route_air_time_monthly') }}
 ),
 
 bts_airports as (
