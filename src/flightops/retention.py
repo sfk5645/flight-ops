@@ -55,10 +55,13 @@ DAILY_RULES: dict[str, int] = {
     "gold/inflight_training_set/": 90,
     # live in-flight scoring (flows/predict_live.py): hourly bundles of snapshots cover the
     # longest window a run reads (~2.5 days); the cached destination history is rebuilt daily;
-    # per-run predictions until the grading step compacts them
+    # per-run predictions until grading (flows/grade_inflight.py) compacts them, with a day
+    # of slack to re-run a failed daily job; graded days for shadow mode; daily scores
     "bronze/opensky_hourly/": 4,
     "silver/dest_history/": 3,
-    "silver/inflight_predictions/": 3,
+    "silver/inflight_predictions/": 4,
+    "silver/inflight_predictions_daily/": 30,
+    "gold/inflight_live_scores/": 90,
 }
 
 _MONTH = re.compile(r"/year=(\d{4})/month=(\d{1,2})/[^/]+$")

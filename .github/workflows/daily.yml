@@ -2,8 +2,9 @@ name: daily
 
 # Started once a day at ~20:00 UTC by an external timer (cron-job.org) calling the
 # workflow_dispatch API (setup in docs/setup.md). By then every flight that took off the
-# previous UTC day has landed. Turns yesterday's snapshots into silver/tracked_flights, then
-# deletes data past its retention window. Both steps are safe to re-run.
+# previous UTC day has landed. Turns yesterday's snapshots into silver/tracked_flights, grades
+# yesterday's live landing predictions against them, then deletes data past its retention
+# window. Every step is safe to re-run.
 on:
   workflow_dispatch:
     inputs:
@@ -41,6 +42,13 @@ jobs:
         env:
           DAY: ${{ inputs.date }}
         run: uv run python -m flightops.flows.compact_snapshots ${DAY:+--date "$DAY"}
+
+      - name: Grade yesterday's live landing predictions
+        # no predictions for the day (e.g. before live scoring started) is not a reason to stop
+        continue-on-error: true
+        env:
+          DAY: ${{ inputs.date }}
+        run: uv run python -m flightops.flows.grade_inflight ${DAY:+--date "$DAY"}
 
       - name: Delete data past its retention window
         run: uv run python -m flightops.flows.prune_lake
