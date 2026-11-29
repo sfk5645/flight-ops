@@ -175,6 +175,20 @@ models:
                 values: [0, 1, 2, 3]
                 quote: false
 
+  - name: delay_history_monthly
+    description: >
+      BTS delay totals per kind (route, flight, carrier, origin_hour, dest_hour), key and month:
+      completed flights (n), total delay minutes and how many were more than 15 minutes late.
+      The pre-departure model's delay-history inputs, read by live lookups; training_set
+      computes the same totals inline. One file.
+    data_tests:
+      - unique:
+          arguments:
+            column_name: >-
+              kind || '|' || coalesce(carrier, '') || '|' || coalesce(flight_number::varchar, '')
+              || '|' || coalesce(origin, '') || '|' || coalesce(dest, '') || '|'
+              || coalesce(hour_local::varchar, '') || '|' || month_index
+
   - name: route_air_time_monthly
     description: >
       BTS air time per route and month (flights with an air time, and their total minutes).
