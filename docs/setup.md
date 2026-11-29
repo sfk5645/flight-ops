@@ -139,8 +139,8 @@ uv run --env-file .env uvicorn flightops.api:app --port 8000
 Wait for "Application startup complete" (the first request loads the model and tables, ~30 s),
 then open http://localhost:8000/docs: each endpoint has a **Try it out** button.
 
-- **/predep**: airline (2 letters, as BTS codes it: DL, AA, UA, WN, AS, B6, F9, G4, NK, OO, YX,
-  MQ, OH, 9E, HA), flight number, airports, and the scheduled departure and arrival in local
+- **/predep**: airline (2 letters, as BTS codes it; BTS currently reports AA, AS, B6, DL, F9,
+  G4, MQ, OH, OO, UA, WN, YX), flight number, airports, and the scheduled departure and arrival in local
   time from your booking. Returns minutes late at arrival (P10 / P50 / P90: 80% of the time the
   real delay falls between P10 and P90) and the main reasons. Most accurate within the hour
   before departure.
