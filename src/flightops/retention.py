@@ -62,6 +62,9 @@ DAILY_RULES: dict[str, int] = {
     "silver/inflight_predictions/": 4,
     "silver/inflight_predictions_daily/": 30,
     "silver/inflight_shadow/": 4,
+    # live airport weather (aviationweather.gov, flows/live_weather.py): ~1 MB a day
+    "bronze/awc_metar/": 90,
+    "silver/airport_weather_live/": 90,
     "silver/inflight_shadow_daily/": 30,
     "gold/inflight_live_scores/": 90,
 }
