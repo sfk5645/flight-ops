@@ -189,6 +189,12 @@ models:
               || '|' || coalesce(origin, '') || '|' || coalesce(dest, '') || '|'
               || coalesce(hour_local::varchar, '') || '|' || month_index
 
+  - name: us_holidays
+    description: US federal holidays 2020-2040, for live lookups' days_to_holiday. One file.
+    columns:
+      - name: holiday_date
+        data_tests: [unique, not_null]
+
   - name: route_air_time_monthly
     description: >
       BTS air time per route and month (flights with an air time, and their total minutes).

@@ -127,3 +127,24 @@ Until they exist the prediction step is skipped (snapshots are still stored). Pr
 `silver/inflight_predictions/date=D/<snapshot time>.parquet`. Each model version is copied once
 from DagsHub into R2 (`models/`), so runs don't download it every 5 minutes; releasing or rolling
 back a model is moving the `champion` alias on DagsHub.
+
+### Using the local API
+
+On your laptop, from the repo folder:
+
+```
+uv run --env-file .env uvicorn flightops.api:app --port 8000
+```
+
+Wait for "Application startup complete" (the first request loads the model and tables, ~30 s),
+then open http://localhost:8000/docs: each endpoint has a **Try it out** button.
+
+- **/predep**: airline (2 letters, as BTS codes it: DL, AA, UA, WN, AS, B6, F9, G4, NK, OO, YX,
+  MQ, OH, 9E, HA), flight number, airports, and the scheduled departure and arrival in local
+  time from your booking. Returns minutes late at arrival (P10 / P50 / P90: 80% of the time the
+  real delay falls between P10 and P90) and the main reasons. Most accurate within the hour
+  before departure.
+- **/inflight**: a callsign as broadcast (e.g. DAL1184); optionally the scheduled arrival
+  (local) to also get minutes late.
+
+Stop it with Ctrl+C.

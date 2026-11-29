@@ -8,6 +8,7 @@ dependencies = [
     "boto3>=1.36",
     "dbt-duckdb>=1.11.1",
     "duckdb>=2.0.0",
+    "fastapi>=0.165.0",
     "httpx>=0.28.1",
     "lightgbm>=4.7.0",
     "mlflow-skinny>=3.18.0",
@@ -16,6 +17,7 @@ dependencies = [
     "pydantic>=2.9",
     "pydantic-settings>=2.6",
     "timezonefinder>=9.2.0",
+    "uvicorn>=0.54.0",
 ]
 
 [dependency-groups]

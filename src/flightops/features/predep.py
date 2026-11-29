@@ -4,7 +4,7 @@ Built in steps (Phase 5, Nov 2026); so far:
 - delay history: route, flight, airline and airport-hour delays from the BTS months published
   by prediction time, from gold/delay_history_monthly (dbt) with the formulas of
   dbt/macros/history.sql and the rounding of training_set's final select.
-  flows/check_predep_history.py recomputes training rows with this code and compares.
+  flows/check_predep_inputs.py recomputes training rows with this code and compares.
 - airport traffic, today's lateness and the inbound aircraft, from our own tracking
   (tracking_inputs). Training computed them from BTS records (actual takeoff = departure +
   taxi-out, landing = arrival - taxi-in, the plane from its tail number); live they come from
@@ -548,3 +548,148 @@ def bts_carriers(history: pa.Table) -> list[str]:
     con.register("history", history)
     rows = con.sql("select distinct carrier from history where kind = 'carrier' order by 1")
     return [r[0] for r in rows.fetchall()]
+
+
+# --- the flight itself (from what the user enters) and weather at both airports ---
+
+HOLIDAYS_KEY = lake_key("gold", "us_holidays")
+
+FLIGHT_COLUMNS = [
+    "carrier", "origin", "dest", "distance_mi", "sched_elapsed_min", "sched_dep_hour_local",
+    "sched_arr_hour_local", "sched_dep_weekday_local", "month_of_year", "days_to_holiday",
+]  # fmt: skip
+
+# Times are the scheduled ones, in UTC (the lookup converts the user's local times). BTS's
+# distance is the same for every flight of a route; a route BTS never flew gets none.
+_FLIGHT = """
+with dated as (
+    select
+        f.*,
+        timezone(o.tz, f.sched_dep_utc)::date as local_date,
+        hour(timezone(o.tz, f.sched_dep_utc)) as dep_hour,
+        isodow(timezone(o.tz, f.sched_dep_utc)) as dep_weekday,
+        hour(timezone(d.tz, f.sched_arr_utc)) as arr_hour
+    from flights as f
+    left join airports as o on o.iata = f.origin
+    left join airports as d on d.iata = f.dest
+),
+distance as (
+    select origin, dest, arg_max(total / n, month_index) as distance_mi
+    from history
+    where kind = 'distance'
+    group by all
+),
+holiday as (
+    select d.row_id, arg_min(h.holiday_date - d.local_date, abs(h.holiday_date - d.local_date))
+        as days_to_holiday
+    from dated as d
+    cross join holidays as h
+    group by d.row_id
+)
+select
+    d.row_id,
+    d.carrier,
+    d.origin,
+    d.dest,
+    x.distance_mi,
+    (epoch(d.sched_arr_utc - d.sched_dep_utc) // 60)::integer as sched_elapsed_min,
+    d.dep_hour as sched_dep_hour_local,
+    d.arr_hour as sched_arr_hour_local,
+    d.dep_weekday as sched_dep_weekday_local,
+    month(d.local_date) as month_of_year,
+    h.days_to_holiday
+from dated as d
+left join distance as x using (origin, dest)
+left join holiday as h using (row_id)
+order by d.row_id
+"""
+
+WEATHER_COLUMNS = [
+    f"{end}_{name}"
+    for end in ("origin", "dest")
+    for name in (
+        "wx_age_min",
+        "flight_category",
+        "category_change_3h",
+        "thunderstorm",
+        "snow_or_ice",
+        "wind_kt",
+        "gust_kt",
+    )  # fmt: skip
+]
+
+# training_set's weather_now: the latest report observed >= 10 minutes before prediction time
+# and the one 3 hours before that; values only from a report under 3 hours old.
+_WEATHER_ENDS = "\n".join(
+    f"""
+    asof left join weather as {end}_now
+        on {end}_now.airport = f.{end} and {end}_now.observed_utc <= f.known_by
+    asof left join weather as {end}_before
+        on {end}_before.airport = f.{end} and {end}_before.observed_utc <= f.known_by_3h"""
+    for end in ("origin", "dest")
+)
+_WEATHER_VALUES = ",\n".join(
+    f"""
+    date_diff('minute', {e}_now.observed_utc, f.prediction_time) as {e}_wx_age_min,
+    case when {e}_now.observed_utc > f.known_by - interval 3 hour then {e}_now.category end
+        as {e}_flight_category,
+    case when {e}_now.observed_utc > f.known_by - interval 3 hour
+        then {e}_now.category - case when {e}_before.observed_utc > f.known_by_3h - interval 3 hour
+            then {e}_before.category end end as {e}_category_change_3h,
+    case when {e}_now.observed_utc > f.known_by - interval 3 hour then {e}_now.thunderstorm end
+        as {e}_thunderstorm,
+    case when {e}_now.observed_utc > f.known_by - interval 3 hour then {e}_now.snow_or_ice end
+        as {e}_snow_or_ice,
+    case when {e}_now.observed_utc > f.known_by - interval 3 hour then {e}_now.wind_kt end
+        as {e}_wind_kt,
+    case when {e}_now.observed_utc > f.known_by - interval 3 hour then {e}_now.gust_kt end
+        as {e}_gust_kt"""
+    for e in ("origin", "dest")
+)
+_WEATHER = f"""
+with weather as (
+    select
+        airport,
+        observed_utc,
+        case flight_category
+            when 'VFR' then 0 when 'MVFR' then 1 when 'IFR' then 2 when 'LIFR' then 3
+        end::tinyint as category,
+        thunderstorm,
+        snow_or_ice,
+        wind_kt,
+        gust_kt
+    from reports
+),
+f as (
+    select row_id, origin, dest, prediction_time,
+        prediction_time - interval 10 minute as known_by,
+        prediction_time - interval 10 minute - interval 3 hour as known_by_3h
+    from flights
+)
+select f.row_id, {_WEATHER_VALUES}
+from f
+{_WEATHER_ENDS}
+order by f.row_id
+"""
+
+
+def flight_inputs(
+    flights: pa.Table, history: pa.Table, holidays: pa.Table, airports: pa.Table
+) -> pa.Table:
+    """FLIGHT_COLUMNS for flights with carrier, flight_number, origin, dest, sched_dep_utc and
+    sched_arr_utc, in input order."""
+    con = connect()
+    con.register("flights", _numbered(flights))
+    con.register("history", history)
+    con.register("holidays", holidays)
+    con.register("airports", airports)
+    return con.sql(_FLIGHT).to_arrow_table().drop_columns(["row_id"])
+
+
+def weather_inputs(flights: pa.Table, reports: pa.Table) -> pa.Table:
+    """WEATHER_COLUMNS for flights with origin, dest and prediction_time, from airport weather
+    reports in silver's shape (silver/airport_weather or silver/airport_weather_live)."""
+    con = connect()
+    con.register("flights", _numbered(flights))
+    con.register("reports", reports)
+    return con.sql(_WEATHER).to_arrow_table().drop_columns(["row_id"])

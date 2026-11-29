@@ -10,6 +10,8 @@
 --   dest_hour    dest, hour_local (scheduled arr)      arrival delay
 --   air_time     origin, dest                          air time (wheels off to on)
 --   taxi_in      dest                                  taxi-in minutes
+--   distance     origin, dest                          route distance in miles (BTS's, the
+--                                                      same for every flight of a route)
 -- The last two give the inbound aircraft's expected arrival at the gate (intermediate/
 -- int_inbound.sql computes them the same way, from completed flights; late15 means nothing
 -- for them).
@@ -17,12 +19,12 @@
 -- training_set computes the same totals inline (macros/history.sql) and turns them into
 -- averages over the 3 published months; live lookups (flightops/features/predep.py) read this
 -- table and apply the same formulas, because scanning 24 months of BTS per lookup is too slow.
--- flows/check_predep_history.py checks that both give the same numbers.
+-- flows/check_predep_inputs.py checks that both give the same numbers.
 with completed as (
     select
         carrier, flight_number, origin, dest, sched_dep_hour_local,
         hour(timezone(dest_tz, sched_arr_utc)) as sched_arr_hour_local,
-        arr_delay_min, dep_delay_min, air_time_min, taxi_in_min,
+        arr_delay_min, dep_delay_min, air_time_min, taxi_in_min, distance_mi,
         year * 12 + month - 1 as month_index
     from {{ ref('fct_flights_hist') }}
     where status = 'completed' and arr_delay_min is not null
@@ -36,6 +38,7 @@ with completed as (
     ('dest_hour', 'null::varchar', 'null::integer', 'null::varchar', 'dest', 'sched_arr_hour_local', 'arr_delay_min'),
     ('air_time', 'null::varchar', 'null::integer', 'origin', 'dest', 'null::integer', 'air_time_min'),
     ('taxi_in', 'null::varchar', 'null::integer', 'null::varchar', 'dest', 'null::integer', 'taxi_in_min'),
+    ('distance', 'null::varchar', 'null::integer', 'origin', 'dest', 'null::integer', 'distance_mi'),
 ] %}
 {% for kind, carrier, number, origin, dest, hour, delay in kinds %}
 select
