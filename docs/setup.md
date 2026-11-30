@@ -147,4 +147,13 @@ then open http://localhost:8000/docs: each endpoint has a **Try it out** button.
 - **/inflight**: a callsign as broadcast (e.g. DAL1184); optionally the scheduled arrival
   (local) to also get minutes late.
 
+- **/anomalies/now**: unusual flights flagged in the latest 5-minute run (emergency codes,
+  holding, diversions and returns, lost signal, airport slowdowns).
+- **/anomalies/events**: flags of the last few days (5-minute rules plus the daily job's
+  unusual paths and landings far from prediction), with your verdicts so far.
+- **/anomalies/{event_id}/feedback**: your verdict on one event, e.g. `{"real": true, "note":
+  "weather diversion"}`. Kept forever; marking again replaces it.
+- **/anomalies/precision**: per kind and severity, how many events were raised, how many you
+  reviewed, and the share you judged real (Phase 6's pass test).
+
 Stop it with Ctrl+C.
