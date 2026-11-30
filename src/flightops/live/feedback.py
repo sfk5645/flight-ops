@@ -13,7 +13,7 @@ import pandas as pd
 import pyarrow as pa
 
 from flightops.live.anomalies import events_key
-from flightops.storage import LakeStorage
+from flightops.storage import LakeStorage, lake_key
 
 PREFIX = "feedback/anomaly_labels/"
 LOOKBACK_DAYS = 14  # how far back an event can be found to label it
@@ -29,9 +29,16 @@ def label_key(event_id: str) -> str:
     return f"{PREFIX}{event_id}.parquet"
 
 
+def daily_events_key(day: date) -> str:
+    """The daily job's flags (flows/track_anomalies.py), same shape as the 5-minute events."""
+    return lake_key("silver", "track_anomalies", date=day.isoformat())
+
+
 def recent_events(lake: LakeStorage, days: int = LOOKBACK_DAYS) -> pd.DataFrame:
+    """Events from the 5-minute rules and the daily job, the newest `days` days."""
     today = datetime.now(UTC).date()
-    keys = [events_key(today - timedelta(days=n)) for n in range(days)]
+    recent = [today - timedelta(days=n) for n in range(days)]
+    keys = [events_key(d) for d in recent] + [daily_events_key(d) for d in recent]
     keys = [k for k in keys if lake.exists(k)]
     if not keys:
         return pd.DataFrame()

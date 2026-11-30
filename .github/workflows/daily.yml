@@ -51,6 +51,13 @@ jobs:
           DAY: ${{ inputs.date }}
         run: uv run python -m flightops.flows.grade_inflight ${DAY:+--date "$DAY"}
 
+      - name: Flag unusual flight paths and landings far from prediction
+        # retrains the Isolation Forest itself once a week
+        continue-on-error: true
+        env:
+          DAY: ${{ inputs.date }}
+        run: uv run python -m flightops.flows.track_anomalies ${DAY:+--date "$DAY"}
+
       - name: Check the in-flight challenger's shadow mode
         if: env.HAS_MLFLOW == 'true'
         continue-on-error: true

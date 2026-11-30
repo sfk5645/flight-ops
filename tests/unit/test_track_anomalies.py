@@ -1,0 +1,88 @@
+from datetime import UTC, date, datetime, timedelta
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pytest
+
+from flightops.models.anomaly import isolation_forest as forest
+from flightops.models.anomaly.track_features import FEATURES, track_features
+
+T0 = datetime(2026, 11, 28, 12, tzinfo=UTC)
+AIRPORTS = pa.table({"iata": ["ATL", "MCO"], "latitude": [33.64, 28.43],
+                     "longitude": [-84.43, -81.31]})  # fmt: skip
+
+
+def flight_rows(icao24: str, path: list[tuple[float, float]]) -> tuple[dict, list[dict]]:
+    """A 90-minute ATL->MCO flight whose 15-minute positions follow `path`."""
+    flight = {"icao24": icao24, "callsign": "DAL1", "airline_icao": "DAL", "origin": "ATL",
+              "origin_how": "seen", "dest": "MCO", "dest_how": "seen", "first_air_time": T0,
+              "takeoff_time": T0, "landing_time": T0 + timedelta(minutes=90)}  # fmt: skip
+    points = [{"icao24": icao24, "first_air_time": T0,
+               "position_time": T0 + timedelta(minutes=15 * i), "latitude": lat,
+               "longitude": lon, "altitude_m": 10000.0, "speed_ms": 220.0,
+               "track_deg": 150.0 + (90.0 * (i % 2) if len(set(path)) < len(path) else 0)}
+              for i, (lat, lon) in enumerate(path)]  # fmt: skip
+    return flight, points
+
+
+def features(*flights: tuple[dict, list[dict]]) -> pd.DataFrame:
+    return (
+        track_features(
+            pa.Table.from_pylist([f for f, _ in flights]),
+            pa.Table.from_pylist([p for _, ps in flights for p in ps]),
+            AIRPORTS,
+        )
+        .to_pandas()
+        .set_index("icao24")
+    )
+
+
+STRAIGHT = [(33.64 - 0.87 * i, -84.43 + 0.52 * i) for i in range(1, 6)]
+# circles back and forth over the same spot halfway
+CIRCLING = [(31.0, -83.0), (31.5, -83.5), (31.0, -83.0), (31.5, -83.5), (29.5, -82.0)]
+
+
+def test_a_circling_flight_flies_further_and_turns_more() -> None:
+    rows = features(flight_rows("straight", STRAIGHT), flight_rows("circling", CIRCLING))
+    assert rows.loc["straight", "path_ratio"] == pytest.approx(1.0, abs=0.05)
+    assert rows.loc["circling", "path_ratio"] > 1.3
+    assert rows.loc["circling", "turn_deg_per_hour"] > rows.loc["straight", "turn_deg_per_hour"]
+
+
+def synthetic(n: int, seed: int) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    rows = pd.DataFrame({f: rng.normal(1.0, 0.02, n) for f in FEATURES})
+    rows["origin"], rows["dest"] = "ATL", "MCO"
+    rows["route_km"] = 650.0
+    rows["duration_min"] = rng.normal(90, 5, n)
+    rows["max_detour_km"] = rng.normal(20, 5, n)
+    rows["path_ratio"] = rng.normal(1.03, 0.01, n)
+    return rows
+
+
+def test_the_forest_flags_a_flight_unlike_its_route() -> None:
+    model = forest.train(synthetic(5000, 1), date(2026, 11, 28))
+    odd = synthetic(1, 2).assign(path_ratio=2.5, duration_min=200.0, max_detour_km=300.0)
+    scored = model.flag(pd.concat([synthetic(200, 3), odd], ignore_index=True))
+    assert scored["flagged"].iloc[-1]
+    assert scored["flagged"].iloc[:-1].mean() < 0.02
+    reason = forest.explain(scored.tail(1), model.prepare(synthetic(5000, 1)))[0]
+    assert reason.startswith("route_")
+
+
+def test_rare_routes_are_judged_against_similar_distances(lake: object) -> None:
+    rows = synthetic(3000, 4)
+    model = forest.train(rows, date(2026, 11, 28))
+    # a route never seen in training, but of the same length and shape, is not unusual
+    new_route = synthetic(50, 5).assign(origin="BOS", dest="DCA")
+    assert model.flag(new_route)["route_duration_min"].median() == pytest.approx(1.0, abs=0.05)
+
+
+def test_model_round_trips_through_storage(lake: object) -> None:
+    model = forest.train(synthetic(1000, 6), date(2026, 11, 28))
+    forest.save(lake, model)  # type: ignore[arg-type]
+    loaded = forest.load_current(lake)  # type: ignore[arg-type]
+    assert loaded is not None and loaded.trained_on == date(2026, 11, 28)
+    sample = synthetic(20, 7)
+    np.testing.assert_allclose(loaded.scores(sample), model.scores(sample))

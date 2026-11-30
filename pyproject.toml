@@ -16,6 +16,7 @@ dependencies = [
     "pyarrow>=17",
     "pydantic>=2.9",
     "pydantic-settings>=2.6",
+    "scikit-learn>=1.9.1",
     "timezonefinder>=9.2.0",
     "uvicorn>=0.54.0",
 ]
