@@ -65,6 +65,9 @@ DAILY_RULES: dict[str, int] = {
     # pre-departure lookups (features/predep.py): caches rebuilt per tracked day
     "silver/recent_legs/": 3,
     "silver/traffic_normal/": 3,
+    # unusual-flight flags (live/anomalies.py): events kept for review; coverage map cache
+    "silver/anomaly_events/": 90,
+    "silver/coverage_cells/": 3,
     # live airport weather (aviationweather.gov, flows/live_weather.py): ~1 MB a day
     "bronze/awc_metar/": 90,
     "silver/airport_weather_live/": 90,

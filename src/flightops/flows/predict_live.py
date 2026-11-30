@@ -11,7 +11,9 @@ Runs right after each 5-minute OpenSky snapshot (same workflow). One run:
    landing (P10, P50, P90);
 5. writes silver/inflight_predictions/date=D/<snapshot time>.parquet;
 6. in shadow mode (a `challenger` alias on a version other than the champion), scores the
-   same planes with the challenger into silver/inflight_shadow (graded daily, never shown).
+   same planes with the challenger into silver/inflight_shadow (graded daily, never shown);
+7. flags unusual flights (live/anomalies.py: emergencies, holding, diversions, lost signal,
+   airport slowdowns).
 
 Re-running for the same snapshot rewrites the same file. Planes whose usual destination isn't
 known (or isn't a BTS airport) get no prediction, as in training.
@@ -34,6 +36,7 @@ from flightops.features.inflight import (
     window_start,
 )
 from flightops.features.predep import LEG_COLUMNS, LIVE_LEGS_KEY
+from flightops.live import anomalies
 from flightops.live.champion import challenger_version, load_champion, load_version
 from flightops.live.window import latest_snapshot, window_positions
 from flightops.models.delay.inflight import CATEGORICAL, FEATURES
@@ -111,6 +114,12 @@ def predict(lake: LakeStorage, now: datetime) -> pa.Table:
         shadow_table = prediction_table(challenger, features, snapshot, shadow)
         lake.write_parquet(predictions_key(snapshot, SHADOW), shadow_table, overwrite=True)
         log.info("shadow mode: challenger v%s scored the same %d planes", shadow, len(features))
+
+    # unusual-flight flags (Phase 6); a failure there must not cost the predictions above
+    try:
+        anomalies.run(lake, snapshot, positions, flights, reference.airports)
+    except Exception:
+        log.exception("anomaly rules failed")
 
     log.info(
         "%s: %d planes predicted with %s v%s from %d snapshot rows (%s to %s); read %.0f s,"

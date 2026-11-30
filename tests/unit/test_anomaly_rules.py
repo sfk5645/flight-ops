@@ -1,0 +1,145 @@
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pandas as pd
+import pyarrow as pa
+
+from flightops.ingestion.opensky import SCHEMA
+from flightops.live.anomalies import update_events
+from flightops.models.anomaly.rules import detect
+
+NOW = datetime(2026, 11, 29, 18, tzinfo=UTC)
+AIRPORTS = pa.table(
+    {
+        "iata": ["ATL", "LGA", "BOS", "LAX"],
+        "type": ["large_airport"] * 4,
+        "latitude": [33.64, 40.78, 42.37, 33.94],
+        "longitude": [-84.43, -73.87, -71.01, -118.41],
+        "tz": ["America/New_York"] * 3 + ["America/Los_Angeles"],
+    }
+)
+FLIGHT_FIELDS = {
+    "icao24": pa.string(), "callsign": pa.string(), "airline_icao": pa.string(),
+    "carrier": pa.string(), "origin": pa.string(), "origin_how": pa.string(),
+    "dest": pa.string(), "dest_how": pa.string(), "end_reason": pa.string(),
+    "first_air_time": pa.timestamp("us", tz="UTC"), "takeoff_time": pa.timestamp("us", tz="UTC"),
+    "landing_time": pa.timestamp("us", tz="UTC"), "last_air_time": pa.timestamp("us", tz="UTC"),
+    "max_altitude_m": pa.float64(), "last_latitude": pa.float64(),
+    "last_longitude": pa.float64(), "last_altitude_m": pa.float64(),
+}  # fmt: skip
+HISTORY = pa.schema(
+    [("callsign", pa.string()), ("origin", pa.string()), ("dest", pa.string()),
+     ("first_air_time", pa.timestamp("us", tz="UTC")),
+     ("landing_time", pa.timestamp("us", tz="UTC"))]
+)  # fmt: skip
+
+
+def flight(**change: Any) -> dict[str, Any]:
+    row = {"icao24": "a1", "callsign": "DAL100", "airline_icao": "DAL", "carrier": "DL",
+           "origin": "ATL", "origin_how": "seen", "dest": "BOS", "dest_how": "seen",
+           "end_reason": "landing_seen", "first_air_time": NOW - timedelta(hours=3),
+           "takeoff_time": NOW - timedelta(hours=3), "landing_time": NOW - timedelta(hours=1),
+           "last_air_time": NOW - timedelta(hours=1), "max_altitude_m": 11000.0,
+           "last_latitude": 42.3, "last_longitude": -71.0, "last_altitude_m": 300.0}  # fmt: skip
+    return row | change
+
+
+def usual(dest: str, days_ago: int) -> dict[str, Any]:
+    took_off = NOW - timedelta(days=days_ago)
+    return {"callsign": "DAL100", "origin": "ATL", "dest": dest, "first_air_time": took_off,
+            "landing_time": took_off + timedelta(hours=2)}  # fmt: skip
+
+
+def squawk_rows(icao24: str, codes: list[str]) -> list[dict[str, Any]]:
+    """One row per snapshot (5 minutes apart, the last one at NOW)."""
+    start = NOW - timedelta(minutes=5 * (len(codes) - 1))
+    return [{"snapshot_time": int((start + timedelta(minutes=5 * i)).timestamp()),
+             "icao24": icao24, "callsign": "X1", "squawk": code, "on_ground": False,
+             "latitude": 40.0, "longitude": -80.0, "baro_altitude": 9000.0,
+             "geo_altitude": None} for i, code in enumerate(codes)]  # fmt: skip
+
+
+def run(
+    flights: list[dict[str, Any]] = (),  # type: ignore[assignment]
+    history: list[dict[str, Any]] = (),  # type: ignore[assignment]
+    squawks: list[dict[str, Any]] = (),  # type: ignore[assignment]
+    normal_deps: dict[str, float] | None = None,
+) -> pd.DataFrame:
+    squawk_schema = pa.schema([f for f in SCHEMA if f.name in (
+        "snapshot_time", "icao24", "callsign", "squawk", "on_ground", "latitude", "longitude",
+        "baro_altitude", "geo_altitude")])  # fmt: skip
+    deps = normal_deps or {"ATL": 0.0}
+    normal = pa.table({"airport": list(deps), "weekday_local": [7] * len(deps),
+                       "hour_local": [13] * len(deps), "deps_3h_normal": list(deps.values()),
+                       "arrs_3h_normal": [0.0] * len(deps)})  # fmt: skip
+    return detect(
+        now=NOW,
+        positions=pa.Table.from_pylist([], schema=SCHEMA),
+        flights=pa.Table.from_pylist(list(flights), schema=pa.schema(FLIGHT_FIELDS)),
+        squawks=pa.Table.from_pylist(list(squawks), schema=squawk_schema),
+        history=pa.Table.from_pylist(list(history), schema=HISTORY),
+        normal=normal,
+        coverage=pa.table(
+            {"lat_cell": [0], "lon_cell": [0], "points_per_day": [0.0], "vanished_per_day": [0.0]}
+        ),  # fmt: skip
+        airports=AIRPORTS,
+        bts_carriers=["DL"],
+    ).to_pandas()
+
+
+def test_steady_emergency_code_is_flagged_garbled_codes_are_not() -> None:
+    flags = run(squawks=[
+        *squawk_rows("steady", ["2201"] * 10 + ["7700", "7700"]),
+        *squawk_rows("garbled", ["3371", "7123", "7334", "1200", "6670", "7700", "7700"]),
+        *squawk_rows("once", ["2201"] * 10 + ["7700"]),
+    ])  # fmt: skip
+    assert flags["icao24"].tolist() == ["steady"]
+    assert flags["detail"].iloc[0] == "squawk 7700 (emergency)"
+
+
+def test_landing_somewhere_new_near_the_usual_destination_is_a_diversion() -> None:
+    history = [usual("LGA", d) for d in (1, 2, 3)]
+    flags = run([flight(dest="BOS")], history)  # BOS is ~300 km from LGA
+    assert flags[["kind", "airport", "severity"]].values.tolist() == [["diversion", "BOS", "high"]]
+    # an airport it flew to during the week is a routine, not a diversion
+    assert run([flight(dest="BOS")], [*history, usual("BOS", 4)]).empty
+    # far from the usual destination: probably a schedule change
+    far = run([flight(dest="LAX", last_latitude=33.9, last_longitude=-118.4)], history)
+    assert far["severity"].tolist() == ["low"]
+
+
+def test_ground_blips_and_guessed_origins_are_not_diversions() -> None:
+    history = [usual("LGA", d) for d in (1, 2, 3)]
+    blip = flight(dest="ATL", landing_time=NOW - timedelta(hours=2, minutes=58))
+    guessed = flight(icao24="a2", origin_how="previous_leg")
+    assert run([blip, guessed], history).empty
+
+
+def test_airport_slowdown_needs_a_working_network() -> None:
+    # Sunday 13:00 local (18:00 UTC): ATL normally 20 takeoffs in 3 hours, now 2; the rest
+    # of the network normal
+    def takeoffs(airport: str, n: int) -> list[dict[str, Any]]:
+        return [flight(icao24=f"{airport}{i}", origin=airport,
+                       takeoff_time=NOW - timedelta(hours=2),
+                       first_air_time=NOW - timedelta(hours=2)) for i in range(n)]  # fmt: skip
+
+    normal = {"ATL": 20.0, "LGA": 20.0, "BOS": 20.0, "LAX": 20.0}
+    busy = [*takeoffs("LGA", 20), *takeoffs("BOS", 20), *takeoffs("LAX", 20)]
+    flags = run([*takeoffs("ATL", 2), *busy], normal_deps=normal)
+    assert flags[["kind", "airport"]].values.tolist() == [["airport_slowdown", "ATL"]]
+    assert flags["detail"].iloc[0] == "2 takeoffs in the last 3 hours, normally 20"
+    # everything quiet at once means our data stopped, not the airports
+    assert run(takeoffs("ATL", 2), normal_deps=normal).empty
+
+
+def test_events_continue_while_flagged_and_restart_after_a_gap() -> None:
+    flag = pd.DataFrame([{"kind": "holding", "subject": "a1", "icao24": "a1", "callsign": "X",
+                          "airport": None, "latitude": 1.0, "longitude": 2.0,
+                          "altitude_m": 3.0, "detail": "d", "severity": "medium"}])  # fmt: skip
+    empty = pd.DataFrame(columns=[*flag.columns, "event_id", "first_seen", "last_seen", "runs"])
+    events, current = update_events(empty, flag, NOW)
+    later, current2 = update_events(events, flag, NOW + timedelta(minutes=5))
+    assert len(later) == 1 and later["runs"].iloc[0] == 2
+    assert current2["event_id"].iloc[0] == current["event_id"].iloc[0]
+    much_later, _ = update_events(later, flag, NOW + timedelta(hours=2))
+    assert len(much_later) == 2

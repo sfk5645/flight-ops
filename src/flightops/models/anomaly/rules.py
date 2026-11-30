@@ -1,0 +1,389 @@
+"""Rule-based flags for unusual flights, checked every 5 minutes (flows/predict_live.py).
+
+Each rule finds a clear-cut situation; the Isolation Forest (Phase 6 step 2) looks for the
+strange flights rules can't describe. One row per flag, with what it is about (a plane or an
+airport), where, and a plain-words detail.
+
+Rules (thresholds measured on real OpenSky data, Nov 2026):
+- emergency      transponder code 7700 (emergency), 7600 (radio failure) or 7500 (unlawful
+                 interference) in the 2 newest airborne snapshots of a plane whose code was
+                 otherwise steady over the last hour. On Nov 28-29 these codes appeared on ~300
+                 planes a day, almost all garbled signals cycling through random codes
+                 (3371, 7123, 7334, ...); in 2 consecutive snapshots ~40; with a steady code
+                 ~20 (12 of them 7700). 7500 that passes is still most likely a transponder
+                 error and is marked so.
+- holding        an airline flight in the air for the last HOLD_WINDOW, fast (average speed
+                 >= HOLD_MIN_SPEED_MS) but never more than HOLD_RADIUS_M from where it has been
+                 on average: circling, usually in a holding pattern near its destination.
+                 Snapshots are 5 minutes apart, too sparse to follow a racetrack's turns, so the
+                 test is "going fast but not getting anywhere".
+- diversion      an airline flight that landed in the last DIVERSION_WINDOW somewhere other
+                 than where the same callsign from the same origin usually goes (>= 3 times in
+                 7 days, the in-flight model's expected destination); landing back at its own
+                 origin is a return. Both ends must have been seen, the flight 20+ minutes and
+                 above 1,500 m: with guessed origins and landings, or ground blips, most flags
+                 were false (Nov 29: 70 at once, mostly 0-5 minute "returns").
+- signal_lost    a plane last seen at cruise height (>= CRUISE_M), not near an airport, 20-90
+                 minutes ago, in a 1-degree square where cruising planes pass often and
+                 rarely vanish (coverage_cells, previous days). OpenSky's receivers lose planes
+                 at cruise height constantly (Nov 29: 227 in 70 minutes with "busy square" as the
+                 only test), so a loss only stands out where losses are rare.
+- airport_slowdown  takeoffs at a BTS airport in the 3 whole hours before now under
+                 SLOWDOWN_RATIO of normal (same local weekday and hour, tracked days), when
+                 normal is at least SLOWDOWN_MIN_NORMAL. Skipped when the whole network is
+                 down too (that means our data stopped, not the airports).
+"""
+
+from datetime import datetime, timedelta
+
+import pyarrow as pa
+
+from flightops.duck import connect
+from flightops.features.inflight import DEST_HISTORY_DAYS
+from flightops.tracking.geo import distance_m
+from flightops.tracking.segments import clean_positions
+
+EMERGENCY = {"7700": "emergency", "7600": "radio failure", "7500": "unlawful interference"}
+STEADY_MAX_CODES = 2  # other codes a plane may show in the hour (a code change by ATC is normal)
+
+HOLD_WINDOW = timedelta(minutes=30)
+HOLD_RADIUS_M = 25_000
+HOLD_MIN_SPEED_MS = 80
+HOLD_MIN_ALTITUDE_M = 600
+HOLD_MIN_POSITIONS = 5
+NEAR_AIRPORT_M = 80_000
+
+DIVERSION_WINDOW = timedelta(hours=3)
+DIVERSION_MIN_USUAL = 3
+DIVERSION_MIN_FLIGHT_MIN = 20
+DIVERSION_MIN_ALTITUDE_M = 1500
+# weather and airport closures send flights to an airport near their destination; landing far
+# away is more often the airline flying that number on a new route
+DIVERSION_NEAR_M = 500_000
+
+CRUISE_M = 6000
+LOST_AFTER = timedelta(minutes=20)  # a leg only ends after a 20-minute gap (segments.GAP_S)
+LOST_UNTIL = timedelta(minutes=90)
+LOST_FAR_FROM_AIRPORT_M = 100_000
+# "normally tracked": planes cruise through the 1-degree square often (track points a day) and
+# rarely vanish there (legs that vanished at cruise height a day, previous days)
+COVERED_MIN_POINTS = 50
+COVERED_MAX_VANISHED = 0.5
+
+SLOWDOWN_RATIO = 0.4
+SLOWDOWN_MIN_NORMAL = 15
+NETWORK_MIN_RATIO = 0.7
+
+FLAG_COLUMNS = ["kind", "subject", "icao24", "callsign", "airport", "latitude", "longitude",
+                "altitude_m", "detail", "severity"]  # fmt: skip
+
+
+def _emergency() -> str:
+    codes = ", ".join(f"'{c}'" for c in EMERGENCY)
+    names = " ".join(f"when '{c}' then '{n}'" for c, n in EMERGENCY.items())
+    return f"""
+    with snaps as (
+        select distinct snapshot_time from squawks order by snapshot_time desc limit 2
+    ),
+    newest as (
+        select icao24, any_value(callsign) as callsign, any_value(squawk) as squawk,
+            count(*) as n, arg_max(latitude, snapshot_time) as latitude,
+            arg_max(longitude, snapshot_time) as longitude,
+            arg_max(coalesce(baro_altitude, geo_altitude), snapshot_time) as altitude_m
+        from squawks
+        where snapshot_time in (select snapshot_time from snaps)
+            and squawk in ({codes}) and not coalesce(on_ground, false)
+        group by icao24
+        having count(*) = 2 and count(distinct squawk) = 1
+    ),
+    steady as (
+        select icao24, count(distinct squawk) filter (where squawk not in ({codes})) as others
+        from squawks
+        group by icao24
+    )
+    select
+        'emergency' as kind, n.icao24 as subject, n.icao24, trim(n.callsign) as callsign,
+        null as airport, n.latitude, n.longitude, n.altitude_m,
+        'squawk ' || n.squawk || ' (' || case n.squawk {names} end || ')' ||
+            case when n.squawk = '7500' then ': most likely a transponder error' else '' end
+            as detail,
+        case when n.squawk = '7500' then 'low' else 'high' end as severity
+    from newest as n
+    join steady as s using (icao24)
+    where s.others <= {STEADY_MAX_CODES}
+    """
+
+
+_HOLDING = f"""
+with recent as (
+    select s.icao24, s.t, s.latitude, s.longitude, s.altitude_m, s.speed_ms
+    from smoothed as s
+    where s.airborne and s.t >= $since
+),
+centre as (
+    select icao24, avg(latitude) as clat, avg(longitude) as clon, count(*) as n,
+        avg(speed_ms) as speed, min(altitude_m) as low, max(t) as last_t
+    from recent
+    group by icao24
+),
+spread as (
+    select r.icao24,
+        max({distance_m("r.latitude", "r.longitude", "c.clat", "c.clon")}) as radius,
+        arg_max(r.latitude, r.t) as latitude, arg_max(r.longitude, r.t) as longitude,
+        arg_max(r.altitude_m, r.t) as altitude_m
+    from recent as r
+    join centre as c using (icao24)
+    group by r.icao24
+),
+held as (
+    select c.*, s.radius, s.latitude, s.longitude, s.altitude_m
+    from centre as c
+    join spread as s using (icao24)
+    where c.n >= {HOLD_MIN_POSITIONS} and c.speed >= {HOLD_MIN_SPEED_MS}
+        and c.low >= {HOLD_MIN_ALTITUDE_M} and s.radius <= {HOLD_RADIUS_M}
+),
+nearest as (
+    select h.icao24, arg_min(a.iata, {distance_m("h.clat", "h.clon", "a.latitude", "a.longitude")})
+        as airport,
+        min({distance_m("h.clat", "h.clon", "a.latitude", "a.longitude")}) as airport_m
+    from held as h
+    join airports as a
+        on a.iata is not null and a.type in ('large_airport', 'medium_airport')
+        and abs(a.latitude - h.clat) < 1 and abs(a.longitude - h.clon) < 1.5
+    group by h.icao24
+)
+select
+    'holding' as kind, h.icao24 as subject, h.icao24, f.callsign,
+    case when n.airport_m <= {NEAR_AIRPORT_M} then n.airport end as airport,
+    h.latitude, h.longitude, h.altitude_m,
+    'circling for 30+ min within ' || round(h.radius / 1000)::int || ' km' ||
+        case when n.airport_m <= {NEAR_AIRPORT_M}
+            then ', ' || round(n.airport_m / 1000)::int || ' km from ' || n.airport else '' end
+        as detail,
+    'medium' as severity
+from held as h
+join flights as f
+    on f.icao24 = h.icao24 and f.end_reason = 'still_flying' and f.airline_icao is not null
+left join nearest as n on n.icao24 = h.icao24
+"""
+
+_DIVERSION = f"""
+with landed_now as (
+    -- both ends actually seen (an origin taken from the previous leg, or a landing guessed from
+    -- where the plane vanished, made most false flags), a real flight (not a ground blip)
+    select * from flights
+    where dest_how = 'seen' and origin_how = 'seen' and landing_time >= $since
+        and airline_icao is not null and callsign is not null
+        and landing_time - takeoff_time >= interval {DIVERSION_MIN_FLIGHT_MIN} minute
+        and max_altitude_m >= {DIVERSION_MIN_ALTITUDE_M}
+),
+usual as (
+    select l.icao24, l.first_air_time, h.dest, count(*) as n, max(h.first_air_time) as last
+    from landed_now as l
+    join history as h
+        on h.callsign = l.callsign and h.origin = l.origin
+        and h.landing_time < l.first_air_time
+        and h.first_air_time >= l.first_air_time - interval {DEST_HISTORY_DAYS} day
+    group by all
+),
+expected as (
+    select icao24, first_air_time,
+        arg_max(dest, struct_pack(n := n, last := last)) as usual_dest, max(n) as times,
+        arg_max(last, struct_pack(n := n, last := last)) as usual_last,
+        list(dest) as all_dests
+    from usual
+    group by all
+)
+select
+    case when l.dest = l.origin then 'return' else 'diversion' end as kind,
+    l.icao24 || '@' || strftime(l.first_air_time, '%Y%m%d%H%M') as subject,
+    l.icao24, l.callsign, l.dest as airport,
+    l.last_latitude as latitude, l.last_longitude as longitude, null::double as altitude_m,
+    case when l.dest = l.origin
+        then 'returned to ' || l.origin || ' (usually flies to ' || e.usual_dest || ')'
+        else 'landed at ' || l.dest || ', usually flies ' || l.origin || '-' || e.usual_dest
+            || ' (' || e.times || ' times in 7 days)' || case when {
+    distance_m("a.latitude", "a.longitude", "u.latitude", "u.longitude")
+} > {DIVERSION_NEAR_M}
+                then ': far from there, possibly a schedule change' else '' end
+    end as detail,
+    case when l.dest = l.origin or {
+    distance_m("a.latitude", "a.longitude", "u.latitude", "u.longitude")
+} <= {DIVERSION_NEAR_M} then 'high' else 'low' end as severity
+from landed_now as l
+join expected as e using (icao24, first_air_time)
+left join airports as a on a.iata = l.dest
+left join airports as u on u.iata = e.usual_dest
+where e.times >= {DIVERSION_MIN_USUAL} and l.dest <> e.usual_dest
+    and e.usual_dest <> l.origin  -- callsigns that usually come back (tours, training)
+    -- somewhere it never went in the 7 days, and the usual pattern still current (flown in
+    -- the last 2 days): a schedule change (Southwest, Nov 29) isn't a diversion
+    and not list_contains(e.all_dests, l.dest)
+    and e.usual_last >= l.first_air_time - interval 2 day
+"""
+
+_SIGNAL_LOST = f"""
+with lost as (
+    select * from flights
+    where end_reason = 'vanished' and last_altitude_m >= {CRUISE_M}
+        and last_air_time between $lost_until and $lost_after
+),
+near as (
+    select l.icao24, l.first_air_time,
+        min({distance_m("l.last_latitude", "l.last_longitude", "a.latitude", "a.longitude")})
+            as airport_m
+    from lost as l
+    join airports as a
+        on a.iata is not null and a.type in ('large_airport', 'medium_airport')
+        and abs(a.latitude - l.last_latitude) < 1.5 and abs(a.longitude - l.last_longitude) < 2
+    group by all
+)
+select
+    'signal_lost' as kind,
+    l.icao24 || '@' || strftime(l.first_air_time, '%Y%m%d%H%M') as subject,
+    l.icao24, l.callsign, null as airport, l.last_latitude as latitude,
+    l.last_longitude as longitude, l.last_altitude_m as altitude_m,
+    'last seen at ' || round(l.last_altitude_m)::int || ' m, '
+        || date_diff('minute', l.last_air_time, $now) || ' min ago, where cruising planes are'
+        || ' normally tracked' as detail,
+    'medium' as severity
+from lost as l
+left join near as n using (icao24, first_air_time)
+join coverage as c
+    on c.lat_cell = floor(l.last_latitude) and c.lon_cell = floor(l.last_longitude)
+where coalesce(n.airport_m, 1e9) > {LOST_FAR_FROM_AIRPORT_M}
+    and c.points_per_day >= {COVERED_MIN_POINTS}
+    and c.vanished_per_day <= {COVERED_MAX_VANISHED}
+"""
+
+_SLOWDOWN = f"""
+with moves as (
+    select origin as airport, count(*) as deps
+    from flights
+    where carrier in (select carrier from bts_carriers) and origin is not null
+        and coalesce(takeoff_time, first_air_time) >= $window_start
+        and coalesce(takeoff_time, first_air_time) < $window_end
+    group by origin
+),
+now_vs_normal as (
+    select a.iata as airport, a.latitude, a.longitude,
+        coalesce(m.deps, 0) as deps, n.deps_3h_normal as normal
+    from normal as n
+    join airports as a on a.iata = n.airport
+    left join moves as m on m.airport = n.airport
+    where n.weekday_local = isodow(timezone(a.tz, $window_end))
+        and n.hour_local = hour(timezone(a.tz, $window_end))
+),
+network as (
+    select sum(deps) / nullif(sum(normal), 0) as ratio from now_vs_normal
+)
+select
+    'airport_slowdown' as kind, airport || '@' || strftime($window_end, '%Y%m%d%H') as subject,
+    null as icao24, null as callsign, airport, latitude, longitude, null::double as altitude_m,
+    deps || ' takeoffs in the last 3 hours, normally ' || round(normal)::int as detail,
+    case when deps <= normal * 0.2 then 'high' else 'medium' end as severity
+from now_vs_normal
+where normal >= {SLOWDOWN_MIN_NORMAL} and deps < normal * {SLOWDOWN_RATIO}
+    and (select ratio from network) >= {NETWORK_MIN_RATIO}
+"""
+
+
+def detect(
+    *,
+    now: datetime,
+    positions: pa.Table,
+    flights: pa.Table,
+    squawks: pa.Table,
+    history: pa.Table,
+    normal: pa.Table,
+    coverage: pa.Table,
+    airports: pa.Table,
+    bts_carriers: list[str],
+) -> pa.Table:
+    """Every rule's flags at `now` (the newest snapshot time), as one table (FLAG_COLUMNS).
+
+    positions: the run's snapshot window; flights: track_flights(positions); squawks: the
+    hour of raw snapshots before now (snapshot_time, icao24, callsign, squawk, on_ground,
+    latitude, longitude, baro_altitude, geo_altitude); history: landed flights of the previous
+    days (features.inflight.cached_history); normal: features.predep traffic normal; coverage:
+    coverage_cells(); airports: silver/airports."""
+    con = connect()
+    recent = positions.filter(
+        pa.compute.greater_equal(
+            positions.column("snapshot_time"), int((now - HOLD_WINDOW).timestamp()) - 600
+        )
+    )
+    clean_positions(con, recent)
+    con.register("flights", flights)
+    con.register("squawks", squawks)
+    con.register("history", history)
+    con.register("normal", normal)
+    con.register("coverage", coverage)
+    con.register("airports", airports)
+    con.register("bts_carriers", pa.table({"carrier": bts_carriers}))
+    end = now.replace(minute=0, second=0, microsecond=0)
+    queries: list[tuple[str, dict[str, object]]] = [
+        (_emergency(), {}),
+        (_HOLDING, {"since": now - HOLD_WINDOW}),
+        (_DIVERSION, {"since": now - DIVERSION_WINDOW}),
+        (
+            _SIGNAL_LOST,
+            {"lost_after": now - LOST_AFTER, "lost_until": now - LOST_UNTIL, "now": now},
+        ),  # fmt: skip
+        (_SLOWDOWN, {"window_start": end - timedelta(hours=3), "window_end": end}),
+    ]
+    columns = ", ".join(FLAG_COLUMNS)
+    tables = [
+        con.sql(f"select {columns} from ({sql})", params=params or None)
+        .to_arrow_table()
+        .cast(_SCHEMA)
+        for sql, params in queries
+    ]
+    return pa.concat_tables(tables)
+
+
+_SCHEMA = pa.schema(
+    [
+        ("kind", pa.string()),
+        ("subject", pa.string()),
+        ("icao24", pa.string()),
+        ("callsign", pa.string()),
+        ("airport", pa.string()),
+        ("latitude", pa.float64()),
+        ("longitude", pa.float64()),
+        ("altitude_m", pa.float64()),
+        ("detail", pa.string()),
+        ("severity", pa.string()),
+    ]
+)
+
+
+_COVERAGE = f"""
+with points as (
+    select floor(latitude)::integer as lat_cell, floor(longitude)::integer as lon_cell,
+        count(*) / $days as points_per_day
+    from track_points
+    where altitude_m >= {CRUISE_M}
+    group by all
+),
+vanished as (
+    select floor(last_latitude)::integer as lat_cell, floor(last_longitude)::integer as lon_cell,
+        count(*) / $days as vanished_per_day
+    from legs
+    where end_reason = 'vanished' and last_altitude_m >= {CRUISE_M}
+    group by all
+)
+select p.lat_cell, p.lon_cell, p.points_per_day, coalesce(v.vanished_per_day, 0)
+    as vanished_per_day
+from points as p
+left join vanished as v using (lat_cell, lon_cell)
+"""
+
+
+def coverage_cells(track_points: pa.Table, legs: pa.Table, days: int) -> pa.Table:
+    """Per 1-degree square: cruise-height track points a day (how many planes pass) and legs
+    lost at cruise height a day, from `days` days of silver/track_points and tracked_flights."""
+    con = connect()
+    con.register("track_points", track_points)
+    con.register("legs", legs)
+    return con.sql(_COVERAGE, params={"days": days}).to_arrow_table()
