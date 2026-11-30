@@ -12,6 +12,10 @@ Endpoints:
              scheduled times (local, from the booking), with the main reasons
 - /inflight  in the air: the newest landing-time prediction for a callsign (predict_live runs
              every 5 minutes), and with the scheduled arrival, minutes late
+- /anomalies/now        unusual flights flagged in the latest 5-minute run
+- /anomalies/events     flag events of the last days, with your verdicts so far
+- /anomalies/{event_id}/feedback   mark an event real (true) or not (false), with a note
+- /anomalies/precision  per kind: events raised, reviewed, share judged real
 - /health    which model versions are loaded
 
 Runs on the owner's laptop only (no public hosting: $0 budget). Reads R2 like the pipelines.
@@ -22,11 +26,15 @@ from functools import cache
 from typing import Annotated, Any
 from zoneinfo import ZoneInfo
 
+import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel
 
 from flightops.duck import connect
 from flightops.features.predep import HISTORY_KEY
 from flightops.flows.predict_live import DATASET as PREDICTIONS
+from flightops.live import feedback
+from flightops.live.anomalies import NOW_KEY
 from flightops.live.lookup import BadQueryError, FlightQuery, PredepLookup
 from flightops.storage import LakeStorage
 
@@ -137,3 +145,57 @@ def predict_inflight(
             }
             result["taxi_in_min"] = round(taxi, 1)
     return result
+
+
+def _records(frame: Any) -> list[dict[str, Any]]:
+    """JSON-friendly rows (times as ISO text, missing values as null)."""
+    out = frame.astype(object).where(frame.notna(), None)
+    return [
+        {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in row.items()}
+        for row in out.to_dict("records")
+    ]
+
+
+@app.get("/anomalies/now")
+def anomalies_now() -> list[dict[str, Any]]:
+    if not lake().exists(NOW_KEY):
+        return []
+    return _records(lake().read_parquet(NOW_KEY).to_pandas())
+
+
+@app.get("/anomalies/events")
+def anomaly_events(
+    days: Annotated[int, Query(ge=1, le=14)] = 2,
+    kind: Annotated[str | None, Query(examples=["diversion"])] = None,
+) -> list[dict[str, Any]]:
+    events = feedback.recent_events(lake(), days)
+    if events.empty:
+        return []
+    if kind:
+        events = events[events["kind"] == kind]
+    verdicts = feedback.labels(lake())
+    if not verdicts.empty:
+        events = events.merge(verdicts[["event_id", "real", "note"]], on="event_id", how="left")
+    return _records(events.sort_values("first_seen", ascending=False))
+
+
+class Verdict(BaseModel):
+    real: bool
+    note: str | None = None
+
+
+@app.post("/anomalies/{event_id}/feedback")
+def anomaly_feedback(event_id: str, verdict: Verdict) -> dict[str, Any]:
+    try:
+        row = feedback.save_label(lake(), event_id, verdict.real, verdict.note)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="no such event in the last 14 days") from error
+    return _records(pd.DataFrame([row]))[0]
+
+
+@app.get("/anomalies/precision")
+def anomaly_precision() -> list[dict[str, Any]]:
+    events = feedback.recent_events(lake(), 90)
+    if events.empty:
+        return []
+    return _records(feedback.precision(events, feedback.labels(lake())))
