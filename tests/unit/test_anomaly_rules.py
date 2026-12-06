@@ -1,3 +1,4 @@
+import math
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -64,6 +65,8 @@ def run(
     history: list[dict[str, Any]] = (),  # type: ignore[assignment]
     squawks: list[dict[str, Any]] = (),  # type: ignore[assignment]
     normal_deps: dict[str, float] | None = None,
+    positions: list[dict[str, Any]] = (),  # type: ignore[assignment]
+    covered: tuple[int, int] = (0, 0),
 ) -> pd.DataFrame:
     squawk_schema = pa.schema([f for f in SCHEMA if f.name in (
         "snapshot_time", "icao24", "callsign", "squawk", "on_ground", "latitude", "longitude",
@@ -74,13 +77,18 @@ def run(
                        "arrs_3h_normal": [0.0] * len(deps)})  # fmt: skip
     return detect(
         now=NOW,
-        positions=pa.Table.from_pylist([], schema=SCHEMA),
+        positions=pa.Table.from_pylist(list(positions), schema=SCHEMA),
         flights=pa.Table.from_pylist(list(flights), schema=pa.schema(FLIGHT_FIELDS)),
         squawks=pa.Table.from_pylist(list(squawks), schema=squawk_schema),
         history=pa.Table.from_pylist(list(history), schema=HISTORY),
         normal=normal,
         coverage=pa.table(
-            {"lat_cell": [0], "lon_cell": [0], "points_per_day": [0.0], "vanished_per_day": [0.0]}
+            {
+                "lat_cell": [covered[0]],
+                "lon_cell": [covered[1]],
+                "points_per_day": [500.0],
+                "vanished_per_day": [0.0],
+            }
         ),  # fmt: skip
         airports=AIRPORTS,
         bts_carriers=["DL"],
@@ -97,15 +105,19 @@ def test_steady_emergency_code_is_flagged_garbled_codes_are_not() -> None:
     assert flags["detail"].iloc[0] == "squawk 7700 (emergency)"
 
 
+def test_hijack_code_is_not_flagged() -> None:
+    # 7500 has only ever been a transponder error in our data (logged by the live job instead)
+    assert run(squawks=squawk_rows("a1", ["2201"] * 10 + ["7500", "7500"])).empty
+
+
 def test_landing_somewhere_new_near_the_usual_destination_is_a_diversion() -> None:
     history = [usual("LGA", d) for d in (1, 2, 3)]
     flags = run([flight(dest="BOS")], history)  # BOS is ~300 km from LGA
     assert flags[["kind", "airport", "severity"]].values.tolist() == [["diversion", "BOS", "high"]]
     # an airport it flew to during the week is a routine, not a diversion
     assert run([flight(dest="BOS")], [*history, usual("BOS", 4)]).empty
-    # far from the usual destination: probably a schedule change
-    far = run([flight(dest="LAX", last_latitude=33.9, last_longitude=-118.4)], history)
-    assert far["severity"].tolist() == ["low"]
+    # far from the usual destination: usually the airline flying the number on a new route
+    assert run([flight(dest="LAX", last_latitude=33.9, last_longitude=-118.4)], history).empty
 
 
 def test_ground_blips_and_guessed_origins_are_not_diversions() -> None:
@@ -113,6 +125,42 @@ def test_ground_blips_and_guessed_origins_are_not_diversions() -> None:
     blip = flight(dest="ATL", landing_time=NOW - timedelta(hours=2, minutes=58))
     guessed = flight(icao24="a2", origin_how="previous_leg")
     assert run([blip, guessed], history).empty
+
+
+def test_signal_lost_only_after_an_hour_missing() -> None:
+    def lost(minutes: int) -> dict[str, Any]:
+        gone = NOW - timedelta(minutes=minutes)
+        return flight(icao24=f"m{minutes}", end_reason="vanished", dest=None, dest_how=None,
+                      landing_time=None, last_air_time=gone, last_latitude=38.5,
+                      last_longitude=-95.5, last_altitude_m=11000.0)  # fmt: skip
+
+    flags = run([lost(30), lost(70), lost(100)], covered=(38, -96))
+    assert flags[["kind", "icao24"]].values.tolist() == [["signal_lost", "m70"]]
+
+
+def circling(icao24: str) -> list[dict[str, Any]]:
+    """Eight positions 5 minutes apart on a 5 km circle near LGA, at 3,000 m and 120 m/s."""
+    rows = []
+    for i in range(8):
+        t = int((NOW - timedelta(minutes=5 * (7 - i))).timestamp())
+        angle = i * math.pi / 4
+        rows.append({"snapshot_time": t, "time_position": t, "last_contact": t, "icao24": icao24,
+                     "callsign": "DAL100", "latitude": 40.9 + 0.045 * math.sin(angle),
+                     "longitude": -73.9 + 0.06 * math.cos(angle), "baro_altitude": 3000.0,
+                     "geo_altitude": 3000.0, "on_ground": False, "velocity": 120.0,
+                     "true_track": 0.0, "vertical_rate": 0.0})  # fmt: skip
+    return rows
+
+
+def test_holding_is_flagged_unless_the_callsign_flies_loops() -> None:
+    airborne = flight(end_reason="still_flying", dest=None, dest_how=None, landing_time=None)
+    flags = run([airborne], positions=circling("a1"))
+    assert flags["kind"].tolist() == ["holding"] and flags["airport"].tolist() == ["LGA"]
+    # a callsign whose flights land where they took off (flight school, survey) circles by design
+    days = [NOW - timedelta(days=d) for d in (1, 2)]
+    loops = [{"callsign": "DAL100", "origin": "LGA", "dest": "LGA", "first_air_time": t,
+              "landing_time": t + timedelta(hours=1)} for t in days]  # fmt: skip
+    assert run([airborne], history=loops, positions=circling("a1")).empty
 
 
 def test_airport_slowdown_needs_a_working_network() -> None:

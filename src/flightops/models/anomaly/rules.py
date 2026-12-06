@@ -10,24 +10,34 @@ Rules (thresholds measured on real OpenSky data, Nov 2026):
                  otherwise steady over the last hour. On Nov 28-29 these codes appeared on ~300
                  planes a day, almost all garbled signals cycling through random codes
                  (3371, 7123, 7334, ...); in 2 consecutive snapshots ~40; with a steady code
-                 ~20 (12 of them 7700). 7500 that passes is still most likely a transponder
-                 error and is marked so.
+                 ~20 (12 of them 7700). 7500 (unlawful interference) is not flagged: it passed
+                 these tests 30 times Nov 30-Dec 3, every one surely a transponder error;
+                 live/anomalies.py only logs how many planes show it.
 - holding        an airline flight in the air for the last HOLD_WINDOW, fast (average speed
                  >= HOLD_MIN_SPEED_MS) but never more than HOLD_RADIUS_M from where it has been
                  on average: circling, usually in a holding pattern near its destination.
                  Snapshots are 5 minutes apart, too sparse to follow a racetrack's turns, so the
-                 test is "going fast but not getting anywhere".
+                 test is "going fast but not getting anywhere". Callsigns that mostly fly loops
+                 (landing where they took off, in the destination history) are skipped: flight
+                 schools, survey and patrol flights circle by design (90 of 884 holds Nov 30-
+                 Dec 3; 316 were airliners that landed nearby within 90 minutes).
 - diversion      an airline flight that landed in the last DIVERSION_WINDOW somewhere other
                  than where the same callsign from the same origin usually goes (>= 3 times in
                  7 days, the in-flight model's expected destination); landing back at its own
                  origin is a return. Both ends must have been seen, the flight 20+ minutes and
                  above 1,500 m: with guessed origins and landings, or ground blips, most flags
-                 were false (Nov 29: 70 at once, mostly 0-5 minute "returns").
-- signal_lost    a plane last seen at cruise height (>= CRUISE_M), not near an airport, 20-90
+                 were false (Nov 29: 70 at once, mostly 0-5 minute "returns"). Only landings
+                 within DIVERSION_NEAR_M of the usual destination: weather and closures send
+                 flights to a nearby airport, while a landing far away was the airline flying
+                 the number on a new route 60 times out of 116 (Nov 30-Dec 3: the same callsign
+                 flew it again later).
+- signal_lost    a plane last seen at cruise height (>= CRUISE_M), not near an airport, 60-90
                  minutes ago, in a 1-degree square where cruising planes pass often and
                  rarely vanish (coverage_cells, previous days). OpenSky's receivers lose planes
                  at cruise height constantly (Nov 29: 227 in 70 minutes with "busy square" as the
-                 only test), so a loss only stands out where losses are rare.
+                 only test), so a loss only stands out where losses are rare. Even there 96% of
+                 losses flagged at 20 minutes came back (Nov 30-Dec 3: the daily job joined the
+                 gap); every plane that stayed gone had been missing 75+ minutes.
 - airport_slowdown  takeoffs at a BTS airport in the 3 whole hours before now under
                  SLOWDOWN_RATIO of normal (same local weekday and hour, tracked days), when
                  normal is at least SLOWDOWN_MIN_NORMAL. Skipped when the whole network is
@@ -43,7 +53,8 @@ from flightops.features.inflight import DEST_HISTORY_DAYS
 from flightops.tracking.geo import distance_m
 from flightops.tracking.segments import clean_positions
 
-EMERGENCY = {"7700": "emergency", "7600": "radio failure", "7500": "unlawful interference"}
+EMERGENCY = {"7700": "emergency", "7600": "radio failure"}
+HIJACK = "7500"  # logged, not flagged (see above)
 STEADY_MAX_CODES = 2  # other codes a plane may show in the hour (a code change by ATC is normal)
 
 HOLD_WINDOW = timedelta(minutes=30)
@@ -51,6 +62,7 @@ HOLD_RADIUS_M = 25_000
 HOLD_MIN_SPEED_MS = 80
 HOLD_MIN_ALTITUDE_M = 600
 HOLD_MIN_POSITIONS = 5
+HOLD_LOOP_SHARE = 0.5  # skip callsigns whose landed flights mostly ended where they started
 NEAR_AIRPORT_M = 80_000
 
 DIVERSION_WINDOW = timedelta(hours=3)
@@ -58,11 +70,12 @@ DIVERSION_MIN_USUAL = 3
 DIVERSION_MIN_FLIGHT_MIN = 20
 DIVERSION_MIN_ALTITUDE_M = 1500
 # weather and airport closures send flights to an airport near their destination; landing far
-# away is more often the airline flying that number on a new route
+# away is more often the airline flying that number on a new route, so it isn't flagged
 DIVERSION_NEAR_M = 500_000
 
 CRUISE_M = 6000
-LOST_AFTER = timedelta(minutes=20)  # a leg only ends after a 20-minute gap (segments.GAP_S)
+# a leg ends after a 20-minute gap (segments.GAP_S), but most planes come back within 45 minutes
+LOST_AFTER = timedelta(minutes=60)
 LOST_UNTIL = timedelta(minutes=90)
 LOST_FAR_FROM_AIRPORT_M = 100_000
 # "normally tracked": planes cruise through the 1-degree square often (track points a day) and
@@ -104,10 +117,8 @@ def _emergency() -> str:
     select
         'emergency' as kind, n.icao24 as subject, n.icao24, trim(n.callsign) as callsign,
         null as airport, n.latitude, n.longitude, n.altitude_m,
-        'squawk ' || n.squawk || ' (' || case n.squawk {names} end || ')' ||
-            case when n.squawk = '7500' then ': most likely a transponder error' else '' end
-            as detail,
-        case when n.squawk = '7500' then 'low' else 'high' end as severity
+        'squawk ' || n.squawk || ' (' || case n.squawk {names} end || ')' as detail,
+        'high' as severity
     from newest as n
     join steady as s using (icao24)
     where s.others <= {STEADY_MAX_CODES}
@@ -165,6 +176,12 @@ from held as h
 join flights as f
     on f.icao24 = h.icao24 and f.end_reason = 'still_flying' and f.airline_icao is not null
 left join nearest as n on n.icao24 = h.icao24
+where f.callsign not in (
+    select callsign from history
+    where callsign is not null
+    group by callsign
+    having avg((origin = dest)::int) >= {HOLD_LOOP_SHARE}
+)
 """
 
 _DIVERSION = f"""
@@ -202,14 +219,9 @@ select
     case when l.dest = l.origin
         then 'returned to ' || l.origin || ' (usually flies to ' || e.usual_dest || ')'
         else 'landed at ' || l.dest || ', usually flies ' || l.origin || '-' || e.usual_dest
-            || ' (' || e.times || ' times in 7 days)' || case when {
-    distance_m("a.latitude", "a.longitude", "u.latitude", "u.longitude")
-} > {DIVERSION_NEAR_M}
-                then ': far from there, possibly a schedule change' else '' end
+            || ' (' || e.times || ' times in 7 days)'
     end as detail,
-    case when l.dest = l.origin or {
-    distance_m("a.latitude", "a.longitude", "u.latitude", "u.longitude")
-} <= {DIVERSION_NEAR_M} then 'high' else 'low' end as severity
+    'high' as severity
 from landed_now as l
 join expected as e using (icao24, first_air_time)
 left join airports as a on a.iata = l.dest
@@ -220,6 +232,9 @@ where e.times >= {DIVERSION_MIN_USUAL} and l.dest <> e.usual_dest
     -- the last 2 days): a schedule change (Southwest, Nov 29) isn't a diversion
     and not list_contains(e.all_dests, l.dest)
     and e.usual_last >= l.first_air_time - interval 2 day
+    and (l.dest = l.origin or {
+    distance_m("a.latitude", "a.longitude", "u.latitude", "u.longitude")
+} <= {DIVERSION_NEAR_M})
 """
 
 _SIGNAL_LOST = f"""

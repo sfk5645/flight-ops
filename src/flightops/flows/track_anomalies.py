@@ -75,7 +75,9 @@ def _event(kind: str, subject: str, day: date, **values: object) -> dict[str, ob
     }  # fmt: skip
 
 
-def unusual_tracks(model: forest.TrackModel, rows: pd.DataFrame, day: date) -> list[dict[str, object]]:
+def unusual_tracks(
+    model: forest.TrackModel, rows: pd.DataFrame, day: date
+) -> list[dict[str, object]]:
     scored = model.flag(rows)
     flagged = scored[scored["flagged"]].sort_values("score")
     reasons = forest.explain(flagged, scored)
