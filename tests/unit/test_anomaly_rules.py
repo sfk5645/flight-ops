@@ -12,11 +12,12 @@ from flightops.models.anomaly.rules import detect
 NOW = datetime(2026, 11, 29, 18, tzinfo=UTC)
 AIRPORTS = pa.table(
     {
-        "iata": ["ATL", "LGA", "BOS", "LAX"],
-        "type": ["large_airport"] * 4,
-        "latitude": [33.64, 40.78, 42.37, 33.94],
-        "longitude": [-84.43, -73.87, -71.01, -118.41],
-        "tz": ["America/New_York"] * 3 + ["America/Los_Angeles"],
+        "iata": ["ATL", "LGA", "BOS", "LAX", "EWR", "XLG"],
+        "type": ["large_airport"] * 5 + ["small_airport"],  # XLG: a small field beside LGA
+        "latitude": [33.64, 40.78, 42.37, 33.94, 40.69, 40.80],
+        "longitude": [-84.43, -73.87, -71.01, -118.41, -74.17, -73.95],
+        "elevation_ft": [1026.0, 21.0, 20.0, 128.0, 18.0, 10.0],
+        "tz": ["America/New_York"] * 3 + ["America/Los_Angeles"] + ["America/New_York"] * 2,
     }
 )
 FLIGHT_FIELDS = {
@@ -27,7 +28,8 @@ FLIGHT_FIELDS = {
     "landing_time": pa.timestamp("us", tz="UTC"), "last_air_time": pa.timestamp("us", tz="UTC"),
     "max_altitude_m": pa.float64(), "last_latitude": pa.float64(),
     "last_longitude": pa.float64(), "last_altitude_m": pa.float64(),
-    "last_vertical_rate_ms": pa.float64(),
+    "last_vertical_rate_ms": pa.float64(), "positions": pa.int64(),
+    "first_ground_time": pa.timestamp("us", tz="UTC"),
 }  # fmt: skip
 HISTORY = pa.schema(
     [("callsign", pa.string()), ("origin", pa.string()), ("dest", pa.string()),
@@ -42,7 +44,8 @@ def flight(**change: Any) -> dict[str, Any]:
            "end_reason": "landing_seen", "first_air_time": NOW - timedelta(hours=3),
            "takeoff_time": NOW - timedelta(hours=3), "landing_time": NOW - timedelta(hours=1),
            "last_air_time": NOW - timedelta(hours=1), "max_altitude_m": 11000.0,
-           "last_latitude": 42.3, "last_longitude": -71.0, "last_altitude_m": 300.0}  # fmt: skip
+           "last_latitude": 42.3, "last_longitude": -71.0, "last_altitude_m": 300.0,
+           "positions": 30, "first_ground_time": NOW - timedelta(minutes=58)}  # fmt: skip
     return row | change
 
 
@@ -104,6 +107,8 @@ def test_steady_emergency_code_is_flagged_garbled_codes_are_not() -> None:
     ])  # fmt: skip
     assert flags["icao24"].tolist() == ["steady"]
     assert flags["detail"].iloc[0] == "squawk 7700 (emergency)"
+    # recorded, not an alarm: emergency planes almost always carry on normally (Dec 8 review)
+    assert flags["severity"].iloc[0] == "info"
 
 
 def test_hijack_code_is_not_flagged() -> None:
@@ -126,6 +131,26 @@ def test_ground_blips_and_guessed_origins_are_not_diversions() -> None:
     blip = flight(dest="ATL", landing_time=NOW - timedelta(hours=2, minutes=58))
     guessed = flight(icao24="a2", origin_how="previous_leg")
     assert run([blip, guessed], history).empty
+
+
+def test_glitched_landings_are_not_diversions() -> None:
+    history = [usual("LGA", d) for d in (1, 2, 3)]
+    # one garbled airborne report from a plane that never left the gate
+    ghost = flight(dest="ATL", positions=1)
+    # "on the ground" 4 minutes after a report at cruise height
+    dropped = flight(icao24="a2", last_altitude_m=10_000.0, last_air_time=NOW - timedelta(hours=1),
+                     first_ground_time=NOW - timedelta(minutes=56))  # fmt: skip
+    # a small field 7 km from the usual airport: the same landing under the wrong name
+    renamed = flight(icao24="a3", dest="XLG")
+    assert run([ghost, dropped, renamed], history).empty
+
+
+def test_a_diversion_says_when_the_plane_squawked_first() -> None:
+    history = [usual("LGA", d) for d in (1, 2, 3)]
+    codes = squawk_rows("a1", ["2201", "7700", "7700", "2201"])
+    flags = run([flight(dest="BOS")], history, squawks=codes)
+    diversion = flags[flags["kind"] == "diversion"]
+    assert diversion["detail"].iloc[0].endswith(", after squawking 7700")
 
 
 def test_signal_lost_only_after_an_hour_missing() -> None:
@@ -155,15 +180,16 @@ def test_signal_lost_is_an_alarm_after_a_warning_sign() -> None:
     assert flags["detail"].str.contains("descending at 35 m/s|after squawking 7700").all()
 
 
-def circling(icao24: str) -> list[dict[str, Any]]:
-    """Eight positions 5 minutes apart on a 5 km circle near LGA, at 3,000 m and 120 m/s."""
+def circling(icao24: str, lat: float = 40.9, lon: float = -73.9) -> list[dict[str, Any]]:
+    """Eight positions 5 minutes apart on a 5 km circle (near LGA by default), at 3,000 m and
+    120 m/s."""
     rows = []
     for i in range(8):
         t = int((NOW - timedelta(minutes=5 * (7 - i))).timestamp())
         angle = i * math.pi / 4
         rows.append({"snapshot_time": t, "time_position": t, "last_contact": t, "icao24": icao24,
-                     "callsign": "DAL100", "latitude": 40.9 + 0.045 * math.sin(angle),
-                     "longitude": -73.9 + 0.06 * math.cos(angle), "baro_altitude": 3000.0,
+                     "callsign": "DAL100", "latitude": lat + 0.045 * math.sin(angle),
+                     "longitude": lon + 0.06 * math.cos(angle), "baro_altitude": 3000.0,
                      "geo_altitude": 3000.0, "on_ground": False, "velocity": 120.0,
                      "true_track": 0.0, "vertical_rate": 0.0})  # fmt: skip
     return rows
@@ -224,3 +250,17 @@ def test_three_airline_planes_holding_at_one_airport_is_an_alarm() -> None:
     assert (flags[flags["kind"] == "holding"]["severity"] == "info").all()
     # two planes: routine, no airport alarm
     assert "airport_holding" not in run(flights[:2], positions=positions[:16])["kind"].tolist()
+
+
+def test_holding_groups_at_nearby_airports_are_one_alarm() -> None:
+    # two planes holding near LGA and one near EWR (27 km away): one queue, one alarm
+    planes = {"h0": (40.9, -73.9), "h1": (40.9, -73.9), "h2": (40.6, -74.3)}
+    flights = [flight(icao24=p, callsign=f"DAL{i}", end_reason="still_flying", dest=None,
+                      dest_how=None, landing_time=None) for i, p in enumerate(planes)]  # fmt: skip
+    positions = [row for p, (lat, lon) in planes.items() for row in circling(p, lat, lon)]
+    flags = run(flights, positions=positions)
+    assert sorted(flags.loc[flags["kind"] == "holding", "airport"]) == ["EWR", "LGA", "LGA"]
+    alarm = flags[flags["kind"] == "airport_holding"]
+    assert alarm["detail"].tolist() == [
+        "3 airline planes holding near LGA (and nearby EWR) (DAL0, DAL1, DAL2)"
+    ]

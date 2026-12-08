@@ -16,7 +16,10 @@ Rules (thresholds measured on real OpenSky data, Nov 2026):
                  (3371, 7123, 7334, ...); in 2 consecutive snapshots ~40; with a steady code
                  ~20 (12 of them 7700). 7500 (unlawful interference) is not flagged: it passed
                  these tests 30 times Nov 30-Dec 3, every one surely a transponder error;
-                 live/anomalies.py only logs how many planes show it.
+                 live/anomalies.py only logs how many planes show it. Recorded as info: in
+                 the Dec 8 review none of 4 emergency planes did anything unusual afterwards
+                 (all carried on to their usual destination). When one does turn back or land
+                 elsewhere the return/diversion alarm fires and says it squawked first.
 - holding        (info) an airline flight in the air for the last HOLD_WINDOW, fast (average speed
                  >= HOLD_MIN_SPEED_MS) but never more than HOLD_RADIUS_M from where it has been
                  on average: circling, usually in a holding pattern near its destination.
@@ -32,6 +35,9 @@ Rules (thresholds measured on real OpenSky data, Nov 2026):
 - airport_holding  AIRPORT_HOLD_MIN or more airline planes holding near the same airport at
                  once: weather, a closed runway, congestion. One plane holding is routine
                  (~140 a day); 3+ at one airport happened ~7 times a day Nov 30-Dec 7.
+                 Airports within AIRPORT_HOLD_MERGE_M of each other count as one alarm, named
+                 after the one with most planes (Dec 8: one storm at Kuala Lumpur made three
+                 alarms, at KUL, Subang and Malacca).
 - diversion      an airline flight that landed in the last DIVERSION_WINDOW somewhere other
                  than where the same callsign from the same origin usually goes (>= 3 times in
                  7 days, the in-flight model's expected destination); landing back at its own
@@ -41,7 +47,13 @@ Rules (thresholds measured on real OpenSky data, Nov 2026):
                  within DIVERSION_NEAR_M of the usual destination: weather and closures send
                  flights to a nearby airport, while a landing far away was the airline flying
                  the number on a new route 60 times out of 116 (Nov 30-Dec 3: the same callsign
-                 flew it again later).
+                 flew it again later). Dec 8 review, 6 of 10 false: three "returns" were
+                 planes that never left the gate but sent one garbled airborne report
+                 (14,000-23,000 m), one landing came 4 minutes after a report at cruise
+                 height, one was San Diego named as a small field 13 km away. So: at least
+                 DIVERSION_MIN_POSITIONS airborne reports, a possible final descent (at most
+                 LANDING_MAX_DESCENT_MS from the last airborne report) and more than
+                 DIVERSION_SAME_AIRPORT_M from the usual destination.
 - signal_lost    a plane last seen at cruise height (>= CRUISE_M), not near an airport, 60-90
                  minutes ago, in a 1-degree square where cruising planes pass often and
                  rarely vanish (coverage_cells, previous days). OpenSky's receivers lose planes
@@ -79,6 +91,7 @@ HOLD_MIN_POSITIONS = 5
 HOLD_LOOP_SHARE = 0.5  # skip callsigns whose landed flights mostly ended where they started
 AIRPORT_HOLD_MIN = 3
 AIRPORT_HOLD_HIGH = 6
+AIRPORT_HOLD_MERGE_M = 100_000  # holding groups this close are one event (one storm, one queue)
 NEAR_AIRPORT_M = 80_000
 
 DIVERSION_WINDOW = timedelta(hours=3)
@@ -88,6 +101,11 @@ DIVERSION_MIN_ALTITUDE_M = 1500
 # weather and airport closures send flights to an airport near their destination; landing far
 # away is more often the airline flying that number on a new route, so it isn't flagged
 DIVERSION_NEAR_M = 500_000
+# a "different" airport this close to the usual one is the same landing given the wrong name
+# (an approach position reported on the ground beside a small airfield)
+DIVERSION_SAME_AIRPORT_M = 15_000
+DIVERSION_MIN_POSITIONS = 3  # airborne reports; ghost flights have one garbled one
+LANDING_MAX_DESCENT_MS = 25  # faster from the last airborne report to the ground is a glitch
 
 CRUISE_M = 6000
 # a leg ends after a 20-minute gap (segments.GAP_S), but most planes come back within 45 minutes
@@ -140,7 +158,7 @@ def _emergency() -> str:
         'emergency' as kind, n.icao24 as subject, n.icao24, trim(n.callsign) as callsign,
         null as airport, n.latitude, n.longitude, n.altitude_m,
         'squawk ' || n.squawk || ' (' || case n.squawk {names} end || ')' as detail,
-        'high' as severity
+        'info' as severity
     from newest as n
     join steady as s using (icao24)
     where s.others <= {STEADY_MAX_CODES}
@@ -209,17 +227,44 @@ where f.callsign not in (
 """
 
 _AIRPORT_HOLDING = f"""
+with per_airport as (
+    select h.airport, count(*) as n, list(h.callsign) as callsigns,
+        any_value(a.latitude) as latitude, any_value(a.longitude) as longitude,
+        any_value(a.type) as type
+    from holds as h
+    join airports as a on a.iata = h.airport
+    where h.airport is not null
+    group by h.airport
+),
+-- each airport joins the busiest holding airport within reach (itself if it is the busiest)
+lead as (
+    select p.airport,
+        arg_max(q.airport, (q.n, q.type = 'large_airport', q.airport)) as lead
+    from per_airport as p
+    join per_airport as q
+        on {distance_m("p.latitude", "p.longitude", "q.latitude", "q.longitude")}
+            <= {AIRPORT_HOLD_MERGE_M}
+    group by p.airport
+),
+-- and that one's leader in turn, so a chain (Malacca -> Subang -> KUL) ends in one place
+lead2 as (
+    select a.airport, b.lead from lead as a join lead as b on b.airport = a.lead
+)
 select
-    'airport_holding' as kind, h.airport as subject, null as icao24, null as callsign,
-    h.airport, a.latitude, a.longitude, null::double as altitude_m,
-    count(*) || ' airline planes holding near ' || h.airport || ' (' ||
-        string_agg(h.callsign, ', ' order by h.callsign) || ')' as detail,
-    case when count(*) >= {AIRPORT_HOLD_HIGH} then 'high' else 'medium' end as severity
-from holds as h
-join airports as a on a.iata = h.airport
-where h.airport is not null
-group by h.airport, a.latitude, a.longitude
-having count(*) >= {AIRPORT_HOLD_MIN}
+    'airport_holding' as kind, l.lead as subject, null as icao24, null as callsign,
+    l.lead as airport, any_value(c.latitude) as latitude, any_value(c.longitude) as longitude,
+    null::double as altitude_m,
+    sum(p.n) || ' airline planes holding near ' || l.lead
+        || coalesce(' (and nearby ' || string_agg(p.airport, ', ' order by p.airport)
+            filter (where p.airport <> l.lead) || ')', '')
+        || ' (' || array_to_string(list_sort(flatten(list(p.callsigns))), ', ') || ')'
+        as detail,
+    case when sum(p.n) >= {AIRPORT_HOLD_HIGH} then 'high' else 'medium' end as severity
+from per_airport as p
+join lead2 as l using (airport)
+join per_airport as c on c.airport = l.lead
+group by l.lead
+having sum(p.n) >= {AIRPORT_HOLD_MIN}
 """
 
 _DIVERSION = f"""
@@ -231,6 +276,14 @@ with landed_now as (
         and airline_icao is not null and callsign is not null
         and landing_time - takeoff_time >= interval {DIVERSION_MIN_FLIGHT_MIN} minute
         and max_altitude_m >= {DIVERSION_MIN_ALTITUDE_M}
+        and positions >= {DIVERSION_MIN_POSITIONS}
+),
+squawked as (
+    select icao24, min(squawk) as squawk
+    from squawks
+    where squawk in ({", ".join(f"'{c}'" for c in EMERGENCY)}) and not coalesce(on_ground, false)
+    group by icao24
+    having count(*) >= 2
 ),
 usual as (
     select l.icao24, l.first_air_time, h.dest, count(*) as n, max(h.first_air_time) as last
@@ -258,12 +311,13 @@ select
         then 'returned to ' || l.origin || ' (usually flies to ' || e.usual_dest || ')'
         else 'landed at ' || l.dest || ', usually flies ' || l.origin || '-' || e.usual_dest
             || ' (' || e.times || ' times in 7 days)'
-    end as detail,
+    end || coalesce(', after squawking ' || q.squawk, '') as detail,
     'high' as severity
 from landed_now as l
 join expected as e using (icao24, first_air_time)
 left join airports as a on a.iata = l.dest
 left join airports as u on u.iata = e.usual_dest
+left join squawked as q on q.icao24 = l.icao24
 where e.times >= {DIVERSION_MIN_USUAL} and l.dest <> e.usual_dest
     and e.usual_dest <> l.origin  -- callsigns that usually come back (tours, training)
     -- somewhere it never went in the 7 days, and the usual pattern still current (flown in
@@ -272,7 +326,11 @@ where e.times >= {DIVERSION_MIN_USUAL} and l.dest <> e.usual_dest
     and e.usual_last >= l.first_air_time - interval 2 day
     and (l.dest = l.origin or {
     distance_m("a.latitude", "a.longitude", "u.latitude", "u.longitude")
-} <= {DIVERSION_NEAR_M})
+} between {DIVERSION_SAME_AIRPORT_M} and {DIVERSION_NEAR_M})
+    -- a real landing: from the last airborne report down to the airport in the time available
+    and coalesce(l.last_altitude_m, 0) - coalesce(a.elevation_ft * 0.3048, 0)
+        <= {LANDING_MAX_DESCENT_MS} * greatest(
+            epoch(coalesce(l.first_ground_time, l.landing_time) - l.last_air_time), 60)
 """
 
 _SIGNAL_LOST = f"""
