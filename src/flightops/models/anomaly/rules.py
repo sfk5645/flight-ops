@@ -4,6 +4,10 @@ Each rule finds a clear-cut situation; the Isolation Forest (Phase 6 step 2) loo
 strange flights rules can't describe. One row per flag, with what it is about (a plane or an
 airport), where, and a plain-words detail.
 
+Severity "info" means recorded (shown on the map, counted) but not an alarm: single planes
+holding and planes lost with no warning sign happen hundreds of times a day and were never
+incidents when checked (Dec 2026). Alarms are every other severity (ALARM_SEVERITIES).
+
 Rules (thresholds measured on real OpenSky data, Nov 2026):
 - emergency      transponder code 7700 (emergency), 7600 (radio failure) or 7500 (unlawful
                  interference) in the 2 newest airborne snapshots of a plane whose code was
@@ -13,14 +17,21 @@ Rules (thresholds measured on real OpenSky data, Nov 2026):
                  ~20 (12 of them 7700). 7500 (unlawful interference) is not flagged: it passed
                  these tests 30 times Nov 30-Dec 3, every one surely a transponder error;
                  live/anomalies.py only logs how many planes show it.
-- holding        an airline flight in the air for the last HOLD_WINDOW, fast (average speed
+- holding        (info) an airline flight in the air for the last HOLD_WINDOW, fast (average speed
                  >= HOLD_MIN_SPEED_MS) but never more than HOLD_RADIUS_M from where it has been
                  on average: circling, usually in a holding pattern near its destination.
                  Snapshots are 5 minutes apart, too sparse to follow a racetrack's turns, so the
                  test is "going fast but not getting anywhere". Callsigns that mostly fly loops
                  (landing where they took off, in the destination history) are skipped: flight
                  schools, survey and patrol flights circle by design (90 of 884 holds Nov 30-
-                 Dec 3; 316 were airliners that landed nearby within 90 minutes).
+                 Dec 3; 316 were airliners that landed nearby within 90 minutes). Only real
+                 airlines (the callsign prefix maps to an IATA carrier): 37% of holds were
+                 military, school and survey callsigns. Named after the nearest large airport
+                 within NEAR_AIRPORT_M, else the nearest medium one (Singapore's holding areas
+                 are nearer the Tengah air base than Changi).
+- airport_holding  AIRPORT_HOLD_MIN or more airline planes holding near the same airport at
+                 once: weather, a closed runway, congestion. One plane holding is routine
+                 (~140 a day); 3+ at one airport happened ~7 times a day Nov 30-Dec 7.
 - diversion      an airline flight that landed in the last DIVERSION_WINDOW somewhere other
                  than where the same callsign from the same origin usually goes (>= 3 times in
                  7 days, the in-flight model's expected destination); landing back at its own
@@ -37,7 +48,10 @@ Rules (thresholds measured on real OpenSky data, Nov 2026):
                  at cruise height constantly (Nov 29: 227 in 70 minutes with "busy square" as the
                  only test), so a loss only stands out where losses are rare. Even there 96% of
                  losses flagged at 20 minutes came back (Nov 30-Dec 3: the daily job joined the
-                 gap); every plane that stayed gone had been missing 75+ minutes.
+                 gap); every plane that stayed gone had been missing 75+ minutes. An alarm
+                 (high) only with a warning sign before the loss: an emergency code (7700/7600
+                 in 2+ snapshots in the hour before) or descending faster than LOST_DESCENT_MS.
+                 Otherwise info: of 1,207 losses Dec 4-7 none had either sign.
 - airport_slowdown  takeoffs at a BTS airport in the 3 whole hours before now under
                  SLOWDOWN_RATIO of normal (same local weekday and hour, tracked days), when
                  normal is at least SLOWDOWN_MIN_NORMAL. Skipped when the whole network is
@@ -63,6 +77,8 @@ HOLD_MIN_SPEED_MS = 80
 HOLD_MIN_ALTITUDE_M = 600
 HOLD_MIN_POSITIONS = 5
 HOLD_LOOP_SHARE = 0.5  # skip callsigns whose landed flights mostly ended where they started
+AIRPORT_HOLD_MIN = 3
+AIRPORT_HOLD_HIGH = 6
 NEAR_AIRPORT_M = 80_000
 
 DIVERSION_WINDOW = timedelta(hours=3)
@@ -78,6 +94,9 @@ CRUISE_M = 6000
 LOST_AFTER = timedelta(minutes=60)
 LOST_UNTIL = timedelta(minutes=90)
 LOST_FAR_FROM_AIRPORT_M = 100_000
+LOST_DESCENT_MS = -20  # ~4,000 ft/min; normal descents from cruise are 5-15 m/s
+LOST_SIGNS_BEFORE = timedelta(hours=1)
+SQUAWK_LOOKBACK = LOST_UNTIL + LOST_SIGNS_BEFORE  # how much squawk history detect() needs
 # "normally tracked": planes cruise through the 1-degree square often (track points a day) and
 # rarely vanish there (legs that vanished at cruise height a day, previous days)
 COVERED_MIN_POINTS = 50
@@ -86,6 +105,8 @@ COVERED_MAX_VANISHED = 0.5
 SLOWDOWN_RATIO = 0.4
 SLOWDOWN_MIN_NORMAL = 15
 NETWORK_MIN_RATIO = 0.7
+
+ALARM_SEVERITIES = ("high", "medium", "low")
 
 FLAG_COLUMNS = ["kind", "subject", "icao24", "callsign", "airport", "latitude", "longitude",
                 "altitude_m", "detail", "severity"]  # fmt: skip
@@ -112,6 +133,7 @@ def _emergency() -> str:
     steady as (
         select icao24, count(distinct squawk) filter (where squawk not in ({codes})) as others
         from squawks
+        where snapshot_time >= epoch($recent_start)
         group by icao24
     )
     select
@@ -154,27 +176,29 @@ held as (
         and c.low >= {HOLD_MIN_ALTITUDE_M} and s.radius <= {HOLD_RADIUS_M}
 ),
 nearest as (
-    select h.icao24, arg_min(a.iata, {distance_m("h.clat", "h.clon", "a.latitude", "a.longitude")})
-        as airport,
-        min({distance_m("h.clat", "h.clon", "a.latitude", "a.longitude")}) as airport_m
-    from held as h
-    join airports as a
-        on a.iata is not null and a.type in ('large_airport', 'medium_airport')
-        and abs(a.latitude - h.clat) < 1 and abs(a.longitude - h.clon) < 1.5
-    group by h.icao24
+    select icao24, arg_min(iata, (type <> 'large_airport', m)) as airport,
+        arg_min(m, (type <> 'large_airport', m)) as airport_m
+    from (
+        select h.icao24, a.iata, a.type,
+            {distance_m("h.clat", "h.clon", "a.latitude", "a.longitude")} as m
+        from held as h
+        join airports as a
+            on a.iata is not null and a.type in ('large_airport', 'medium_airport')
+            and abs(a.latitude - h.clat) < 1 and abs(a.longitude - h.clon) < 1.5
+    )
+    where m <= {NEAR_AIRPORT_M}
+    group by icao24
 )
 select
-    'holding' as kind, h.icao24 as subject, h.icao24, f.callsign,
-    case when n.airport_m <= {NEAR_AIRPORT_M} then n.airport end as airport,
+    'holding' as kind, h.icao24 as subject, h.icao24, f.callsign, n.airport,
     h.latitude, h.longitude, h.altitude_m,
     'circling for 30+ min within ' || round(h.radius / 1000)::int || ' km' ||
-        case when n.airport_m <= {NEAR_AIRPORT_M}
-            then ', ' || round(n.airport_m / 1000)::int || ' km from ' || n.airport else '' end
+        coalesce(', ' || round(n.airport_m / 1000)::int || ' km from ' || n.airport, '')
         as detail,
-    'medium' as severity
+    'info' as severity
 from held as h
 join flights as f
-    on f.icao24 = h.icao24 and f.end_reason = 'still_flying' and f.airline_icao is not null
+    on f.icao24 = h.icao24 and f.end_reason = 'still_flying' and f.carrier is not null
 left join nearest as n on n.icao24 = h.icao24
 where f.callsign not in (
     select callsign from history
@@ -182,6 +206,20 @@ where f.callsign not in (
     group by callsign
     having avg((origin = dest)::int) >= {HOLD_LOOP_SHARE}
 )
+"""
+
+_AIRPORT_HOLDING = f"""
+select
+    'airport_holding' as kind, h.airport as subject, null as icao24, null as callsign,
+    h.airport, a.latitude, a.longitude, null::double as altitude_m,
+    count(*) || ' airline planes holding near ' || h.airport || ' (' ||
+        string_agg(h.callsign, ', ' order by h.callsign) || ')' as detail,
+    case when count(*) >= {AIRPORT_HOLD_HIGH} then 'high' else 'medium' end as severity
+from holds as h
+join airports as a on a.iata = h.airport
+where h.airport is not null
+group by h.airport, a.latitude, a.longitude
+having count(*) >= {AIRPORT_HOLD_MIN}
 """
 
 _DIVERSION = f"""
@@ -243,6 +281,17 @@ with lost as (
     where end_reason = 'vanished' and last_altitude_m >= {CRUISE_M}
         and last_air_time between $lost_until and $lost_after
 ),
+signs as (  -- an emergency code in 2+ snapshots in the hour before it vanished
+    select l.icao24, l.first_air_time, any_value(s.squawk) as squawk
+    from lost as l
+    join squawks as s
+        on s.icao24 = l.icao24 and s.squawk in ('7700', '7600')
+        and to_timestamp(s.snapshot_time) between l.last_air_time - interval {
+    int(LOST_SIGNS_BEFORE.total_seconds())
+} second and l.last_air_time
+    group by all
+    having count(*) >= 2
+),
 near as (
     select l.icao24, l.first_air_time,
         min({distance_m("l.last_latitude", "l.last_longitude", "a.latitude", "a.longitude")})
@@ -260,10 +309,16 @@ select
     l.last_longitude as longitude, l.last_altitude_m as altitude_m,
     'last seen at ' || round(l.last_altitude_m)::int || ' m, '
         || date_diff('minute', l.last_air_time, $now) || ' min ago, where cruising planes are'
-        || ' normally tracked' as detail,
-    'medium' as severity
+        || ' normally tracked' || case
+            when g.squawk is not null then ', after squawking ' || g.squawk
+            when l.last_vertical_rate_ms <= {LOST_DESCENT_MS} then ', descending at '
+                || round(-l.last_vertical_rate_ms)::int || ' m/s'
+            else ': no warning sign, most likely a coverage gap' end as detail,
+    case when g.squawk is not null or l.last_vertical_rate_ms <= {LOST_DESCENT_MS}
+        then 'high' else 'info' end as severity
 from lost as l
 left join near as n using (icao24, first_air_time)
+left join signs as g using (icao24, first_air_time)
 join coverage as c
     on c.lat_cell = floor(l.last_latitude) and c.lon_cell = floor(l.last_longitude)
 where coalesce(n.airport_m, 1e9) > {LOST_FAR_FROM_AIRPORT_M}
@@ -318,7 +373,7 @@ def detect(
     """Every rule's flags at `now` (the newest snapshot time), as one table (FLAG_COLUMNS).
 
     positions: the run's snapshot window; flights: track_flights(positions); squawks: the
-    hour of raw snapshots before now (snapshot_time, icao24, callsign, squawk, on_ground,
+    SQUAWK_LOOKBACK of raw snapshots before now (snapshot_time, icao24, callsign, squawk, on_ground,
     latitude, longitude, baro_altitude, geo_altitude); history: landed flights of the previous
     days (features.inflight.cached_history); normal: features.predep traffic normal; coverage:
     coverage_cells(); airports: silver/airports."""
@@ -337,9 +392,12 @@ def detect(
     con.register("airports", airports)
     con.register("bts_carriers", pa.table({"carrier": bts_carriers}))
     end = now.replace(minute=0, second=0, microsecond=0)
+    holds = con.sql(_HOLDING, params={"since": now - HOLD_WINDOW}).to_arrow_table()
+    con.register("holds", holds)
     queries: list[tuple[str, dict[str, object]]] = [
-        (_emergency(), {}),
-        (_HOLDING, {"since": now - HOLD_WINDOW}),
+        (_emergency(), {"recent_start": now - timedelta(minutes=55)}),
+        ("select * from holds", {}),
+        (_AIRPORT_HOLDING, {}),
         (_DIVERSION, {"since": now - DIVERSION_WINDOW}),
         (
             _SIGNAL_LOST,

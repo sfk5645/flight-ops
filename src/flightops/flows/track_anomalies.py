@@ -10,7 +10,9 @@ Runs in the daily workflow after that day's tracked flights are built and graded
 2. off_prediction: flights that landed far outside the in-flight model's range given about an
    hour before landing (the prediction nearest 60 minutes out, between 45 and 75): more than
    OFF_MARGIN_MIN before P10 or after P90. Something happened that the model couldn't see
-   (holding, a go-around, a diversion it didn't know about).
+   (holding, a go-around). Only flights that landed where the model expected: when the
+   destination guess was wrong the model timed a landing somewhere else, which says nothing
+   about the flight (Dec 3-5: 185 of 254 such flags).
 
 Writes silver/track_anomalies/date=D/data.parquet (kept 90 days) in the same shape as the
 5-minute events (live/anomalies.py), so feedback and the precision report treat them alike.
@@ -99,6 +101,7 @@ def off_prediction(lake: LakeStorage, day: date) -> list[dict[str, object]]:
     graded = graded[
         (graded["outcome"] == "graded")
         & graded["minutes_to_landing"].between(*OFF_WINDOW)
+        & (graded["dest"] == graded["actual_dest"])
     ]  # fmt: skip
     if graded.empty:
         return []

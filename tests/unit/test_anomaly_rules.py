@@ -27,6 +27,7 @@ FLIGHT_FIELDS = {
     "landing_time": pa.timestamp("us", tz="UTC"), "last_air_time": pa.timestamp("us", tz="UTC"),
     "max_altitude_m": pa.float64(), "last_latitude": pa.float64(),
     "last_longitude": pa.float64(), "last_altitude_m": pa.float64(),
+    "last_vertical_rate_ms": pa.float64(),
 }  # fmt: skip
 HISTORY = pa.schema(
     [("callsign", pa.string()), ("origin", pa.string()), ("dest", pa.string()),
@@ -136,6 +137,22 @@ def test_signal_lost_only_after_an_hour_missing() -> None:
 
     flags = run([lost(30), lost(70), lost(100)], covered=(38, -96))
     assert flags[["kind", "icao24"]].values.tolist() == [["signal_lost", "m70"]]
+    # no warning sign before it vanished: recorded, not an alarm
+    assert flags["severity"].tolist() == ["info"]
+
+
+def test_signal_lost_is_an_alarm_after_a_warning_sign() -> None:
+    gone = NOW - timedelta(minutes=70)
+    lost = {"end_reason": "vanished", "dest": None, "dest_how": None, "landing_time": None,
+            "last_air_time": gone, "last_latitude": 38.5, "last_longitude": -95.5,
+            "last_altitude_m": 11000.0}  # fmt: skip
+    diving = flight(icao24="dive", last_vertical_rate_ms=-35.0, **lost)
+    squawked = flight(icao24="sq", **lost)
+    codes = [{**row, "icao24": "sq", "snapshot_time": row["snapshot_time"] - 75 * 60}
+             for row in squawk_rows("sq", ["2201", "7700", "7700"])]  # fmt: skip
+    flags = run([diving, squawked], squawks=codes, covered=(38, -96)).sort_values("icao24")
+    assert flags[["icao24", "severity"]].values.tolist() == [["dive", "high"], ["sq", "high"]]
+    assert flags["detail"].str.contains("descending at 35 m/s|after squawking 7700").all()
 
 
 def circling(icao24: str) -> list[dict[str, Any]]:
@@ -152,10 +169,12 @@ def circling(icao24: str) -> list[dict[str, Any]]:
     return rows
 
 
-def test_holding_is_flagged_unless_the_callsign_flies_loops() -> None:
+def test_holding_is_recorded_unless_the_callsign_flies_loops() -> None:
     airborne = flight(end_reason="still_flying", dest=None, dest_how=None, landing_time=None)
     flags = run([airborne], positions=circling("a1"))
-    assert flags["kind"].tolist() == ["holding"] and flags["airport"].tolist() == ["LGA"]
+    assert flags[["kind", "airport", "severity"]].values.tolist() == [["holding", "LGA", "info"]]
+    # not a real airline (no carrier for the prefix): military, school, survey
+    assert run([airborne | {"carrier": None}], positions=circling("a1")).empty
     # a callsign whose flights land where they took off (flight school, survey) circles by design
     days = [NOW - timedelta(days=d) for d in (1, 2)]
     loops = [{"callsign": "DAL100", "origin": "LGA", "dest": "LGA", "first_air_time": t,
@@ -191,3 +210,17 @@ def test_events_continue_while_flagged_and_restart_after_a_gap() -> None:
     assert current2["event_id"].iloc[0] == current["event_id"].iloc[0]
     much_later, _ = update_events(later, flag, NOW + timedelta(hours=2))
     assert len(much_later) == 2
+
+
+def test_three_airline_planes_holding_at_one_airport_is_an_alarm() -> None:
+    planes = [f"h{i}" for i in range(3)]
+    flights = [flight(icao24=p, callsign=f"DAL{i}", end_reason="still_flying", dest=None,
+                      dest_how=None, landing_time=None) for i, p in enumerate(planes)]  # fmt: skip
+    positions = [row for p in planes for row in circling(p)]
+    flags = run(flights, positions=positions)
+    alarm = flags[flags["kind"] == "airport_holding"]
+    assert alarm[["airport", "severity"]].values.tolist() == [["LGA", "medium"]]
+    assert alarm["detail"].iloc[0] == "3 airline planes holding near LGA (DAL0, DAL1, DAL2)"
+    assert (flags[flags["kind"] == "holding"]["severity"] == "info").all()
+    # two planes: routine, no airport alarm
+    assert "airport_holding" not in run(flights[:2], positions=positions[:16])["kind"].tolist()

@@ -86,3 +86,19 @@ def test_model_round_trips_through_storage(lake: object) -> None:
     assert loaded is not None and loaded.trained_on == date(2026, 11, 28)
     sample = synthetic(20, 7)
     np.testing.assert_allclose(loaded.scores(sample), model.scores(sample))
+
+
+def test_off_prediction_only_when_the_destination_guess_was_right(lake: object) -> None:
+    from flightops.flows.track_anomalies import off_prediction
+    from flightops.live.grading import daily_key
+
+    def graded(icao24: str, guess: str, landed_in: float) -> dict[str, object]:
+        return {"icao24": icao24, "first_air_time": T0, "position_time": T0, "origin": "ATL",
+                "dest": guess, "actual_dest": "MCO", "minutes_to_landing": landed_in,
+                "minutes_p10": 50.0, "minutes_p50": 55.0, "minutes_p90": 60.0,
+                "outcome": "graded"}  # fmt: skip
+
+    rows = [graded("late", "MCO", 70.0) | {"minutes_p90": 35.0}, graded("wrong", "TPA", 70.0)]
+    lake.write_parquet(daily_key(T0.date()), pa.Table.from_pylist(rows))  # type: ignore[attr-defined]
+    events = off_prediction(lake, T0.date())  # type: ignore[arg-type]
+    assert [e["icao24"] for e in events] == ["late"]

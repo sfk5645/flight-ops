@@ -13,6 +13,7 @@ import pandas as pd
 import pyarrow as pa
 
 from flightops.live.anomalies import events_key
+from flightops.models.anomaly.rules import ALARM_SEVERITIES
 from flightops.storage import LakeStorage, lake_key
 
 PREFIX = "feedback/anomaly_labels/"
@@ -73,7 +74,9 @@ def save_label(lake: LakeStorage, event_id: str, real: bool, note: str | None) -
 
 
 def precision(events: pd.DataFrame, verdicts: pd.DataFrame) -> pd.DataFrame:
-    """Per kind and severity: events raised, how many reviewed, and the share judged real."""
+    """Per kind and severity: alarms raised (info records left out), how many reviewed, and
+    the share judged real."""
+    events = events[events["severity"].isin(ALARM_SEVERITIES)]
     raised = events.groupby(["kind", "severity"]).size().rename("events")
     if verdicts.empty:
         reviewed = pd.DataFrame(columns=["reviewed", "real"])

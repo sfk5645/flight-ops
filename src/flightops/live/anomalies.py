@@ -25,7 +25,13 @@ import pyarrow as pa
 from flightops.features.inflight import cached_history, latest_tracked_day
 from flightops.features.predep import HISTORY_KEY, bts_carriers, cached_traffic_normal
 from flightops.live.window import raw_snapshots
-from flightops.models.anomaly.rules import FLAG_COLUMNS, HIJACK, coverage_cells, detect
+from flightops.models.anomaly.rules import (
+    FLAG_COLUMNS,
+    HIJACK,
+    SQUAWK_LOOKBACK,
+    coverage_cells,
+    detect,
+)
 from flightops.storage import LakeStorage, lake_key
 from flightops.tracking.daily import track_points_key, tracked_flights_key
 
@@ -124,7 +130,7 @@ def run(
     latest = latest_tracked_day(lake)
     carriers = bts_carriers(lake.read_parquet(HISTORY_KEY))
     squawks = lake.read_parquet_many(
-        raw_snapshots(lake, now - timedelta(minutes=55), now), columns=SQUAWK_COLUMNS
+        raw_snapshots(lake, now - SQUAWK_LOOKBACK, now), columns=SQUAWK_COLUMNS
     )
     flags = detect(
         now=now,
@@ -140,7 +146,7 @@ def run(
     hijack = squawks.filter(pa.compute.equal(squawks.column("squawk"), HIJACK))
     if hijack.num_rows:
         # not flagged (rules.py: always a transponder error so far), but worth a line in the log
-        log.info("squawk %s on %d planes in the last hour (not flagged)", HIJACK,
+        log.info("squawk %s on %d planes in the last 2.5 hours (not flagged)", HIJACK,
                  len(set(hijack.column("icao24").to_pylist())))  # fmt: skip
 
     days = [now.date() - timedelta(days=1), now.date()]
