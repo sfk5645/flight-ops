@@ -27,8 +27,10 @@ import pyarrow.parquet as pq
 from flightops.features.inflight import (
     Reference,
     live_features,
+    live_weather_reports,
     load_history,
     window_start,
+    with_dest_weather,
 )
 from flightops.ingestion.opensky import DATASET
 from flightops.models.delay.inflight import CATEGORICAL, FEATURES
@@ -130,7 +132,8 @@ def main() -> None:
         else:
             positions = snapshot_positions(lake, first, moment)
         features = live_features(positions, load_history(lake, latest), reference, latest)
-        live = features.to_pandas()
+        # destination weather as predict_live adds it (live feed reports, since Nov 29 2026)
+        live = with_dest_weather(features.to_pandas(), live_weather_reports(lake, moment))
 
         # training flights in the air at T: a moment before and after it
         in_air = flights[(flights["min"] <= moment) & (flights["max"] >= moment)]

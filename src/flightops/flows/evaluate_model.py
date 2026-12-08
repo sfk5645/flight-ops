@@ -130,7 +130,8 @@ def evaluate(name: str, version: str) -> tuple[list[gates.Gate], str | None]:
 
     def predict_with(model: object) -> gates.Predict:
         def predict(rows: pd.DataFrame) -> pd.DataFrame:
-            sent = registry.signature_example(rows[spec.features], spec.categorical)
+            # each version its own inputs (a champion may predate an input the candidate has)
+            sent = registry.signature_example(rows[registry.input_names(model)], spec.categorical)
             predicted: pd.DataFrame = model.predict(sent)  # type: ignore[attr-defined]
             return predicted.reset_index(drop=True)
 

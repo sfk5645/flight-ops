@@ -27,6 +27,12 @@
 --                         gap); normal = mean of the same hour over the previous 7 days of the
 --                         feed; and planes airborne towards it (by expected destination) in the
 --                         last whole 15 minutes before the moment
+--   destination weather   the latest report at the expected destination observed at least 10
+--                         minutes before the moment, and the one 3 hours before that (same
+--                         rules as training_set's weather_now; values left out when the report
+--                         is over 3 hours old). Reports from the archive (stg_airport_weather)
+--                         and, for days it doesn't cover yet, the live feed
+--                         (stg_airport_weather_live): the two agree report for report (Nov 29).
 -- tests/inflight_training_set_is_point_in_time.sql recomputes a sample from scratch.
 --
 -- Live scoring computes the same inputs in flightops/features/inflight.py (same rules, written
@@ -152,6 +158,26 @@ traffic as (
     from traffic_counts
 ),
 
+-- Archive first; the live feed only for reports the archive doesn't have.
+weather as (
+    select
+        airport,
+        observed_utc,
+        case flight_category
+            when 'VFR' then 0 when 'MVFR' then 1 when 'IFR' then 2 when 'LIFR' then 3
+        end::tinyint as category,
+        thunderstorm,
+        snow_or_ice,
+        wind_kt,
+        gust_kt
+    from (
+        select *, 0 as source from {{ ref('stg_airport_weather') }}
+        union all by name
+        select *, 1 as source from {{ ref('stg_airport_weather_live') }}
+    )
+    qualify row_number() over (partition by airport, observed_utc order by source) = 1
+),
+
 points as (
     select
         p.*,
@@ -228,7 +254,17 @@ features as (
         r.landings_1h as dest_landings_1h,
         round(r.landings_1h_normal, 2)::float as dest_landings_1h_normal,
         (r.landings_1h / nullif(r.landings_1h_normal, 0))::float as dest_landings_1h_ratio,
-        a.inbound_airborne as dest_inbound_airborne
+        a.inbound_airborne as dest_inbound_airborne,
+        date_diff('minute', w.observed_utc, p.position_time) as dest_wx_age_min,
+        w.observed_utc > p.position_time - interval 10 minute - interval 3 hour as wx_fresh,
+        w.category as wx_category,
+        case when w0.observed_utc
+            > p.position_time - interval 10 minute - interval 3 hour - interval 3 hour
+            then w0.category end as wx_category_3h_ago,
+        w.thunderstorm as wx_thunderstorm,
+        w.snow_or_ice as wx_snow_or_ice,
+        w.wind_kt as wx_wind_kt,
+        w.gust_kt as wx_gust_kt
     from points as p
     left join usual_air_time as u using (origin, dest, month_index)
     -- the hour of landings ends at the last 15-minute mark at least 20 minutes back: the slot
@@ -239,10 +275,24 @@ features as (
     left join traffic as a
         on a.feed = p.feed and a.airport = p.dest
         and a.bucket = time_bucket(interval 15 minute, p.position_time) - interval 15 minute
+    asof left join weather as w
+        on w.airport = p.dest and w.observed_utc <= p.position_time - interval 10 minute
+    asof left join weather as w0
+        on w0.airport = p.dest
+        and w0.observed_utc <= p.position_time - interval 10 minute - interval 3 hour
 )
 
 select
-    * exclude (dest_bearing_deg, track_deg),
+    * exclude (
+        dest_bearing_deg, track_deg, wx_fresh, wx_category, wx_category_3h_ago,
+        wx_thunderstorm, wx_snow_or_ice, wx_wind_kt, wx_gust_kt
+    ),
+    case when wx_fresh then wx_category end as dest_flight_category,
+    case when wx_fresh then wx_category - wx_category_3h_ago end as dest_category_change_3h,
+    case when wx_fresh then wx_thunderstorm end as dest_thunderstorm,
+    case when wx_fresh then wx_snow_or_ice end as dest_snow_or_ice,
+    case when wx_fresh then wx_wind_kt end as dest_wind_kt,
+    case when wx_fresh then wx_gust_kt end as dest_gust_kt,
     -- 0 = flying straight at the destination, 180 = flying away from it
     abs(((track_deg - dest_bearing_deg + 540) % 360) - 180)::float as heading_off_deg,
     (route_air_min - minutes_flown)::float as route_remaining_min,

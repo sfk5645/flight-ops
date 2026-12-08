@@ -69,6 +69,13 @@ def as_model_input(rows: pd.DataFrame, categorical: list[str]) -> pd.DataFrame:
     return rows
 
 
+def input_names(model: Any) -> list[str]:
+    """The inputs a loaded model was registered with, in order (its signature). Versions can
+    differ (v3 has no destination weather), so callers send each model its own columns."""
+    names: list[str] = model.metadata.get_input_schema().input_names()
+    return names
+
+
 def signature_example(rows: pd.DataFrame, categorical: list[str]) -> pd.DataFrame:
     """Inputs as callers send them: text categories, float numbers."""
     rows = as_model_input(rows, categorical)

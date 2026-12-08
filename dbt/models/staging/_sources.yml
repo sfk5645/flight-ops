@@ -18,6 +18,11 @@ sources:
         description: >
           One row per airport weather report (METAR, Iowa Environmental Mesonet archive), with the
           flags the models use. Partitioned by year and month.
+      - name: airport_weather_live
+        description: >
+          Same shape as airport_weather, from aviationweather.gov's live feed (flows/live_weather.py),
+          collected every 5 minutes since Nov 29 2026. Partitioned by date; kept 90 days. Covers
+          days the archive can't yet (it publishes a month 2 days after it ends).
       - name: tracked_flights
         description: >
           One row per flight leg seen by our own tracking (OpenSky), with origin, destination,

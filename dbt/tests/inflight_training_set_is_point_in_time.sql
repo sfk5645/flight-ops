@@ -8,6 +8,8 @@
 --   time flown             counted up to the moment, never past it
 --   destination landings   recounted from the flights: same feed, landed at the destination
 --                          in the hour ending at the last 15-minute mark >= 20 minutes back
+--   destination weather    the newest report at the destination observed 10+ minutes before
+--                          the moment (archive or live feed); its age must match
 -- A feature that used the flight's own landing (where it actually went) or newer flights
 -- would differ.
 with sample as (
@@ -71,19 +73,34 @@ recounted_landings as (
         and f.landing_time < time_bucket(interval 15 minute, s.position_time - interval 35 minute)
             + interval 15 minute
     group by all
+),
+
+recomputed_wx as (
+    select s.feed, s.icao24, s.position_time, max(w.observed_utc) as observed_utc
+    from sample as s
+    left join (
+        select airport, observed_utc from {{ ref('stg_airport_weather') }}
+        union all
+        select airport, observed_utc from {{ ref('stg_airport_weather_live') }}
+    ) as w
+        on w.airport = s.dest and w.observed_utc <= s.position_time - interval 10 minute
+    group by all
 )
 
 select s.feed, s.icao24, s.position_time, s.dest, d.dest as dest_check,
     s.dest_landings_1h, n.landings as landings_check,
-    s.route_air_min, a.air_min as route_air_check, s.minutes_flown
+    s.route_air_min, a.air_min as route_air_check, s.minutes_flown,
+    s.dest_wx_age_min, date_diff('minute', w.observed_utc, s.position_time) as wx_age_check
 from sample as s
 left join recomputed_dest as d using (feed, icao24, first_air_time)
 left join recomputed_air as a using (feed, icao24, position_time)
 left join recounted_landings as n using (feed, icao24, position_time)
+left join recomputed_wx as w using (feed, icao24, position_time)
 where s.dest is distinct from d.dest
     or s.dest_landings_1h is distinct from n.landings
     or abs(coalesce(s.route_air_min, -1) - coalesce(a.air_min, -1)) > 0.001
     or s.minutes_flown < 0
+    or s.dest_wx_age_min is distinct from date_diff('minute', w.observed_utc, s.position_time)
     or (
         not s.takeoff_known
         and abs(s.minutes_flown - epoch(s.position_time - s.first_air_time) / 60) > 0.001

@@ -190,3 +190,30 @@ def test_live_history_joins_stored_days_and_newer_window_legs_without_doubles() 
     assert [r["icao24"] for r in rows] == ["a00001"]
     assert rows[0]["dest"] == "LGA"
     assert rows[0]["expected_dest_flights"] == 2
+
+
+def test_destination_weather_is_the_latest_report_ten_minutes_old() -> None:
+    import pandas as pd
+
+    from flightops.features.inflight import DEST_WEATHER_COLUMNS, with_dest_weather
+
+    def report(minutes_before: int, category: str, storm: bool) -> dict[str, Any]:
+        return {"airport": "BOS", "observed_utc": NOW - timedelta(minutes=minutes_before),
+                "visibility_mi": 1.0, "ceiling_ft": 400.0, "wind_kt": 20.0, "gust_kt": 30.0,
+                "weather_codes": "TSRA" if storm else None, "flight_category": category,
+                "thunderstorm": storm, "snow_or_ice": False}  # fmt: skip
+
+    reports = pa.Table.from_pylist([
+        report(200, "VFR", False),  # 3 hours before the report in use
+        report(20, "IFR", True),  # the one in use
+        report(5, "LIFR", False),  # too new: not published yet at the moment
+    ])  # fmt: skip
+    moments = pd.DataFrame({"origin": ["ATL", "ATL"], "dest": ["BOS", "LGA"],
+                            "position_time": [NOW, NOW]})  # fmt: skip
+    out = with_dest_weather(moments, reports)
+    bos, lga = out.iloc[0], out.iloc[1]
+    assert (bos["dest_wx_age_min"], bos["dest_flight_category"]) == (20, 2)
+    assert (bos["dest_category_change_3h"], bool(bos["dest_thunderstorm"])) == (2, True)
+    assert lga[DEST_WEATHER_COLUMNS].isna().all()  # no report there
+    # no reports at all: empty columns, not an error
+    assert with_dest_weather(moments, pa.table({}))[DEST_WEATHER_COLUMNS].isna().all().all()

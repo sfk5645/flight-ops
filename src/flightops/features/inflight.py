@@ -22,6 +22,7 @@ What one run needs:
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+import pandas as pd
 import pyarrow as pa
 
 from flightops.duck import connect
@@ -289,3 +290,42 @@ def live_features(
     ).to_arrow_table()
     moments = current_moments(positions, flights)
     return build_features(moments, history, reference.airports, reference.route_air)
+
+
+# --- destination weather (same rules as training: the latest report 10+ minutes old) ---
+
+DEST_WEATHER_COLUMNS = [
+    "dest_wx_age_min", "dest_flight_category", "dest_category_change_3h", "dest_thunderstorm",
+    "dest_snow_or_ice", "dest_wind_kt", "dest_gust_kt",
+]  # fmt: skip
+
+
+def live_weather_reports(lake: LakeStorage, now: datetime) -> pa.Table:
+    """Airport weather reports from the live feed for today and yesterday (UTC): enough for
+    the report before the moment and the one 3 hours before that."""
+    from flightops.ingestion.live_weather import silver_key
+
+    keys = [silver_key(day) for day in (now.date() - timedelta(days=1), now.date())]
+    keys = [key for key in keys if lake.exists(key)]
+    return lake.read_parquet_many(keys) if keys else pa.table({})
+
+
+def with_dest_weather(features: pd.DataFrame, reports: pa.Table) -> pd.DataFrame:
+    """features plus DEST_WEATHER_COLUMNS at each moment's expected destination, computed by
+    the pre-departure lookup's weather rules (training_set and inflight_training_set use the
+    same ones). No reports at all: the columns are empty, which the model handles."""
+    from flightops.features.predep import weather_inputs
+
+    out = features.copy()
+    if not reports.num_rows or out.empty:
+        for column in DEST_WEATHER_COLUMNS:
+            out[column] = pd.Series(float("nan"), index=out.index, dtype="float64")
+        return out
+    moments = pa.Table.from_pandas(
+        out[["origin", "dest"]].assign(prediction_time=out["position_time"]),
+        preserve_index=False,
+    )
+    weather = weather_inputs(moments, reports).select(DEST_WEATHER_COLUMNS).to_pandas()
+    for column in DEST_WEATHER_COLUMNS:
+        out[column] = weather[column].to_numpy()
+    return out

@@ -33,14 +33,16 @@ from flightops.features.inflight import (
     cached_history,
     latest_tracked_day,
     live_features,
+    live_weather_reports,
     window_start,
+    with_dest_weather,
 )
 from flightops.features.predep import LEG_COLUMNS, LIVE_LEGS_KEY
 from flightops.live import anomalies
 from flightops.live.champion import challenger_version, load_champion, load_version
 from flightops.live.window import latest_snapshot, window_positions
-from flightops.models.delay.inflight import CATEGORICAL, FEATURES
-from flightops.models.registry import INFLIGHT, signature_example
+from flightops.models.delay.inflight import CATEGORICAL
+from flightops.models.registry import INFLIGHT, input_names, signature_example
 from flightops.storage import LakeStorage, lake_key
 from flightops.tracking.daily import track_flights
 
@@ -66,8 +68,9 @@ def prediction_table(
     model: Any, features: pd.DataFrame, snapshot: datetime, version: str
 ) -> pa.Table:
     """One row per plane: who and where it is, minutes to landing and landing times."""
-    # inputs exactly as the logged signature expects them (text categories, float numbers)
-    inputs = signature_example(features[FEATURES], CATEGORICAL)
+    # inputs exactly as the logged signature expects them (its own columns, text categories,
+    # float numbers): in shadow mode the two versions may use different inputs
+    inputs = signature_example(features[input_names(model)], CATEGORICAL)
     minutes = (
         model.predict(inputs) if len(features) else pd.DataFrame(columns=["p10", "p50", "p90"])
     )
@@ -102,6 +105,7 @@ def predict(lake: LakeStorage, now: datetime) -> pa.Table:
     # the tracking, which needs this same ~2-day window
     lake.write_parquet(LIVE_LEGS_KEY, flights.select(LEG_COLUMNS), overwrite=True)
     features = live_features(positions, history, reference, latest_day, flights).to_pandas()
+    features = with_dest_weather(features, live_weather_reports(lake, snapshot))
     built = time.monotonic()
 
     model, version = load_champion(lake, INFLIGHT)
