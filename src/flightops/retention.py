@@ -30,6 +30,10 @@ from flightops.storage import LakeStorage
 log = logging.getLogger(__name__)
 
 BTS_MONTHS = 24
+# Weather runs ahead of BTS (the in-flight model trains on recent weeks, BTS is ~2-3 months
+# late), and the pre-departure training set needs weather back to the oldest BTS month: with
+# only 24 weather months, loading recent ones would delete the oldest BTS months' weather.
+WEATHER_MONTHS = BTS_MONTHS + 4
 
 # R2's free tier is 10 GB (decimal); alert with room to spare.
 SIZE_LIMIT_BYTES = 8 * 10**9
@@ -41,9 +45,9 @@ MONTHLY_RULES: dict[str, int] = {
     "gold/fct_rotations/": BTS_MONTHS,
     # dbt rewrites the partitions it builds but leaves ones that dropped out of its inputs
     "gold/training_set/": BTS_MONTHS,
-    "bronze/iem_metar/": BTS_MONTHS,
-    "silver/airport_weather/": BTS_MONTHS,
-    "quarantine/airport_weather/": BTS_MONTHS,
+    "bronze/iem_metar/": WEATHER_MONTHS,
+    "silver/airport_weather/": WEATHER_MONTHS,
+    "quarantine/airport_weather/": WEATHER_MONTHS,
 }
 
 # Datasets written daily by the live pipeline, added as they are built (Phase 3+).

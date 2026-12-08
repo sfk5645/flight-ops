@@ -22,7 +22,13 @@ log = logging.getLogger(__name__)
 
 
 def stations_for_month(lake: LakeStorage, airports: pa.Table, year: int, month: int) -> list[str]:
-    """IEM station ids of every airport with a BTS flight in the month."""
+    """IEM station ids of every airport with a BTS flight in the month, or in the newest BTS
+    month before it when BTS hasn't published the month yet (~2 months late): the in-flight
+    model needs recent weather for months BTS doesn't have."""
+    while not lake.exists(silver_key(year, month)):
+        year, month = (year, month - 1) if month > 1 else (year - 1, 12)
+        if year < 2000:
+            raise FileNotFoundError("no BTS month in the lake to take airports from")
     flights = lake.read_parquet(silver_key(year, month), columns=["origin", "dest"])
     iata = set(flights.column("origin").to_pylist()) | set(flights.column("dest").to_pylist())
     icao = dict(zip(airports["iata"].to_pylist(), airports["icao"].to_pylist(), strict=True))
