@@ -59,22 +59,60 @@ CRUISE_ALTITUDE_M = 3000
 # Below the range it slowed or stopped (a landing); above it, the sightings don't fit.
 GAP_SPEED_RANGE = (0.7, 1.3)
 
-_OBSERVATIONS = """
+# A position that would need this ground speed to reach from the report before it (and to
+# leave for the one after) is garbled: airliners top out near 330 m/s even in a jet stream.
+# Dec 7 2026: ~40 a day, e.g. a plane leaving Phoenix reported in the South Atlantic, which
+# made the in-flight model predict a 6-hour flight to Las Vegas. Only neighbours this close in
+# time are compared (after a long gap anything is possible).
+TELEPORT_SPEED_MS = 600
+TELEPORT_WINDOW_S = 30 * 60
+
+_OBSERVATIONS = f"""
 create temp table observations as
-select
-    icao24,
-    to_timestamp(time_position) as t,
-    nullif(trim(callsign), '') as callsign,
-    on_ground,
-    coalesce(baro_altitude, geo_altitude) as altitude_m,
-    velocity as speed_ms,
-    vertical_rate as vertical_rate_ms,
-    true_track as track_deg,
-    latitude,
-    longitude
-from positions
-where time_position is not null and latitude is not null and longitude is not null
-qualify row_number() over (partition by icao24, time_position order by snapshot_time) = 1
+with deduped as (
+    select
+        icao24,
+        to_timestamp(time_position) as t,
+        nullif(trim(callsign), '') as callsign,
+        on_ground,
+        coalesce(baro_altitude, geo_altitude) as altitude_m,
+        velocity as speed_ms,
+        vertical_rate as vertical_rate_ms,
+        true_track as track_deg,
+        latitude,
+        longitude
+    from positions
+    where time_position is not null and latitude is not null and longitude is not null
+    qualify row_number() over (partition by icao24, time_position order by snapshot_time) = 1
+),
+neighbours as (
+    select
+        *,
+        lag(latitude) over w as prev_lat, lag(longitude) over w as prev_lon,
+        epoch(t - lag(t) over w) as prev_s,
+        lead(latitude) over w as next_lat, lead(longitude) over w as next_lon,
+        epoch(lead(t) over w - t) as next_s
+    from deduped
+    window w as (partition by icao24 order by t)
+),
+speeds as (
+    select
+        *,
+        case when prev_s <= {TELEPORT_WINDOW_S} then
+            {distance_m("prev_lat", "prev_lon", "latitude", "longitude")} / greatest(prev_s, 30)
+        end as speed_in,
+        case when next_s <= {TELEPORT_WINDOW_S} then
+            {distance_m("latitude", "longitude", "next_lat", "next_lon")} / greatest(next_s, 30)
+        end as speed_out
+    from neighbours
+)
+select * exclude (prev_lat, prev_lon, prev_s, next_lat, next_lon, next_s, speed_in, speed_out)
+from speeds
+-- a garbled position: impossible to reach from the report before and to leave for the one
+-- after (the newest report, with nothing after yet, is judged on the one before)
+where not coalesce(
+    speed_in > {TELEPORT_SPEED_MS} and coalesce(speed_out > {TELEPORT_SPEED_MS}, true), false
+)
 """
 
 _SMOOTHED = f"""

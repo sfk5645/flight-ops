@@ -200,3 +200,19 @@ def test_output_is_identical_regardless_of_input_order() -> None:
     )
     reversed_rows = table.take(list(range(table.num_rows - 1, -1, -1)))
     assert split_legs(table).equals(split_legs(reversed_rows))
+
+
+def test_garbled_positions_are_dropped() -> None:
+    # the first airborne report and one mid-flight report land in the South Atlantic
+    rows = track("a1b2c3", *every(0, 5, "G"), *every(10, 60, "A"), *every(65, 90, "G"))
+    for minute in (10, 35):
+        rows[minute // 5] |= {"latitude": -56.6, "longitude": -22.5}
+    (leg,) = legs(rows)
+    assert leg["positions"] == len(every(10, 60, "A")) - 2
+    assert leg["first_air_time"] == at(15)
+    assert leg["first_latitude"] == 0.0
+    # the newest report, with nothing after it yet, is judged on the one before
+    flying = track("a1b2c3", *every(0, 5, "G"), *every(10, 40, "A"))
+    flying[-1] |= {"latitude": -56.6, "longitude": -22.5}
+    (live,) = legs(flying)
+    assert live["last_air_time"] == at(35)
