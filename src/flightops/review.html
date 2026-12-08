@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alarm Review</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root { --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #5d6675; --line: #dde1e7;
+          --real: #1f8a4c; --false: #b3362f; --accent: #2d5bd3; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171c; --card: #1d2128; --text: #e6e9ee; --muted: #9aa3b2; --line: #2e343d; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.45 system-ui, -apple-system, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 22px; margin: 8px 0 4px; }
+  h2 { font-size: 18px; margin: 28px 0 4px; }
+  .muted { color: var(--muted); }
+  .guide { background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+           padding: 8px 12px; margin: 6px 0 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+          padding: 12px; margin: 10px 0; }
+  .card.done-real { border-left: 5px solid var(--real); }
+  .card.done-false { border-left: 5px solid var(--false); }
+  .head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+  .head b { font-size: 16px; }
+  .map { height: 300px; border-radius: 6px; margin: 8px 0; }
+  .nomap { padding: 16px; text-align: center; border: 1px dashed var(--line); border-radius: 6px;
+           margin: 8px 0; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input[type=text] { flex: 1; min-width: 160px; padding: 7px 9px; border-radius: 6px;
+                     border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+  button { padding: 7px 16px; border-radius: 6px; border: 0; color: #fff; font-weight: 600;
+           cursor: pointer; }
+  button.real { background: var(--real); } button.false { background: var(--false); }
+  .status { font-weight: 600; }
+  .legend span { display: inline-block; margin-right: 12px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+         vertical-align: middle; margin-right: 4px; }
+  #progress { position: sticky; top: 0; background: var(--bg); padding: 8px 0; z-index: 1000;
+              border-bottom: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Alarm review</h1>
+  <div id="progress" class="muted">Loading…</div>
+  <p class="muted">For each alarm: look at the path and the reason, then mark it <b>Real</b>
+  (the plane really did this unusual thing) or <b>False</b> (a data glitch or something normal).
+  A note helps when it's borderline. You can change a verdict by clicking again.</p>
+  <p class="legend muted"><span><i class="dot" style="background:#2d5bd3"></i>path (darker = later)</span>
+  <span><i class="dot" style="background:#e0a100"></i>first position shown</span>
+  <span><i class="dot" style="background:#d12f2f"></i>where the alarm fired</span>
+  <span><i class="dot" style="background:#7a3fd1"></i>airport named in the alarm</span></p>
+  <div id="list"></div>
+</main>
+<script>
+const GUIDE = {
+  airport_holding: "Several airline planes holding near one airport at the same time. No map: real if there's a plausible reason (bad weather, a runway closure, a rush hour at a very busy airport) — a quick web search for the airport and date helps. False if it looks like an ordinary moment.",
+  holding: "Real if the path really goes round in loops (a racetrack or circles) for a while, usually near an airport. False if it's a normal straight path, or scattered jumps that look like bad positions.",
+  signal_lost: "The plane vanished at cruise height. Real if it never comes back in the path (or reappears somewhere that doesn't fit). False if the path picks up again and carries on as normal: that was just a gap in receiver coverage.",
+  emergency: "The transponder showed 7700 (emergency) or 7600 (radio failure). Real if the flight then does something unusual: turns back, descends, lands at a nearby airport. If the path looks completely normal, mark False with a note 'normal path' (it may still have been a real minor emergency; the note keeps that visible).",
+  diversion: "Landed somewhere other than its usual destination. Real if the path heads toward the usual destination and then turns off to land elsewhere. False if it flies straight to where it landed from the start (a planned route, not a diversion).",
+  return: "Landed back where it took off. Real if it departs, then turns around and comes back. False if the path is tiny or broken (a data glitch).",
+  airport_slowdown: "Far fewer takeoffs than normal at this airport. No map: real if you can find a reason (weather, closure, holiday), or it looks plausible for the time; false if it seems like missing data. Mark honestly 'not sure' as False with a note.",
+  unusual_track: "The model found the path shape rare. Real if the path is genuinely odd for an airline flight (big detour, circling, strange descent). False if it's a normal flight, or a flight school/survey plane doing what they always do.",
+  off_prediction: "Landed far earlier or later than predicted about an hour before. Real if the path explains it (holding, a detour, a diversion, a very direct route). False if the path looks ordinary (then the prediction, probably the destination guess, was simply wrong).",
+};
+const NAMES = { airport_holding: "Planes holding at an airport", holding: "Holding", signal_lost: "Signal lost", emergency: "Emergency squawk",
+  diversion: "Diversion", return: "Return to origin", airport_slowdown: "Airport slowdown",
+  unusual_track: "Unusual track (model)", off_prediction: "Landed outside predicted range" };
+
+// the model's reasons in plain words (models/anomaly/track_features.py, isolation_forest.py)
+const WORDS = {
+  route_path_ratio: v => `flew ${v}× the distance this route's flights usually fly`,
+  route_duration_min: v => `took ${v}× as long as this route usually takes`,
+  route_max_detour_km: v => `strayed ${v} km further off the direct line than usual for this route`,
+  turn_deg_per_hour: v => `turned ${v}° per hour (lots of turning)`,
+  climb_descent_cycles: v => `descended 1,000 m+ and climbed back ${v} time(s) mid-flight`,
+  low_far_km: v => `was below 3,000 m while still ${v} km from its destination`,
+  route_km: v => `a very short route (${v} km)`,
+  max_altitude_m: v => `flew at most ${v} m high`,
+  mean_speed_ms: v => `average speed ${v} m/s`,
+  speed_spread: v => `speed varied a lot (spread ${v})`,
+};
+function plain(detail) {
+  return detail.replace(/(\w+) (-?[\d.]+) \((top|bottom) ([\d.]+)%\)/g, (m, name, v, side, pct) =>
+    WORDS[name] ? `${WORDS[name](v)} — rarer than ${(100 - pct).toFixed(2)}% of flights` : m);
+}
+const fmt = t => t ? new Date(t).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "";
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+let events = [];
+
+function progress() {
+  const done = events.filter(e => e.real !== null).length;
+  document.getElementById("progress").textContent =
+    `${done} of ${events.length} reviewed` + (done === events.length ? " — all done, thanks!" : "");
+}
+
+function drawMap(el, e) {
+  const map = L.map(el, { scrollWheelZoom: false });
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    { maxZoom: 12, attribution: "© OpenStreetMap" }).addTo(map);
+  const pts = e.path.map(p => [p[0], p[1]]);
+  const bounds = L.latLngBounds(pts);
+  for (let i = 1; i < pts.length; i++) {
+    const shade = Math.round(200 - 150 * i / pts.length);
+    L.polyline([pts[i - 1], pts[i]], { color: `rgb(45, ${shade - 60}, ${shade + 50})`, weight: 3 })
+      .bindTooltip(`${fmt(e.path[i][3] * 1000)} · ${e.path[i][2]} m`).addTo(map);
+  }
+  L.circleMarker(pts[0], { radius: 6, color: "#e0a100", fillOpacity: 1 })
+    .bindTooltip("first shown: " + fmt(e.path[0][3] * 1000)).addTo(map);
+  if (e.latitude != null) {
+    L.circleMarker([e.latitude, e.longitude], { radius: 8, color: "#d12f2f", fillOpacity: 0.9 })
+      .bindTooltip("alarm: " + fmt(e.first_seen)).addTo(map);
+    bounds.extend([e.latitude, e.longitude]);
+  }
+  if (e.airport_at) {
+    L.circleMarker(e.airport_at, { radius: 7, color: "#7a3fd1", fillOpacity: 0.9 })
+      .bindTooltip(e.airport).addTo(map);
+    bounds.extend(e.airport_at);
+  }
+  map.fitBounds(bounds.pad(0.15));
+}
+
+async function save(e, real, card) {
+  const note = card.querySelector("input").value || null;
+  const status = card.querySelector(".status");
+  status.textContent = "saving…";
+  const r = await fetch(`/anomalies/${e.event_id}/feedback`, { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ real, note }) });
+  if (!r.ok) { status.textContent = "save failed: " + r.status; return; }
+  e.real = real;
+  card.className = "card " + (real ? "done-real" : "done-false");
+  status.textContent = real ? "saved: real" : "saved: false";
+  progress();
+}
+
+async function load() {
+  const r = await fetch("/review/batch");
+  if (!r.ok) { document.getElementById("progress").textContent = (await r.json()).detail; return; }
+  const batch = await r.json();
+  events = batch.events;
+  const list = document.getElementById("list");
+  const kinds = [...new Set(events.map(e => e.kind))];
+  for (const kind of kinds) {
+    const h = document.createElement("h2"); h.textContent = NAMES[kind] || kind; list.append(h);
+    const g = document.createElement("div"); g.className = "guide";
+    g.innerHTML = "<b>What to look for:</b> " + esc(GUIDE[kind] || ""); list.append(g);
+    for (const e of events.filter(x => x.kind === kind)) {
+      const card = document.createElement("div");
+      card.className = "card" + (e.real === true ? " done-real" : e.real === false ? " done-false" : "");
+      card.innerHTML = `
+        <div class="head"><b>${esc(e.callsign || e.airport || e.icao24 || "")}</b>
+          <span class="muted">${esc(fmt(e.first_seen))}${e.runs > 1 ? " · flagged for " + (e.runs * 5) + " min" : ""}</span></div>
+        <div>${esc(e.kind === "unusual_track" ? plain(e.detail) : e.detail)}</div>
+        <div class="mapbox"></div>
+        <div class="row"><input type="text" placeholder="note (optional)" value="${esc(e.note)}">
+          <button class="real">Real</button><button class="false">False</button>
+          <span class="status muted">${e.real === null ? "" : e.real ? "saved: real" : "saved: false"}</span></div>`;
+      const box = card.querySelector(".mapbox");
+      if (e.path && e.path.length > 1) {
+        const m = document.createElement("div"); m.className = "map"; box.append(m);
+        list.append(card); drawMap(m, e);
+      } else {
+        box.innerHTML = `<div class="nomap muted">${(kind === "airport_slowdown" || kind === "airport_holding")
+          ? "No map for airport alarms." : "No path available (positions are kept 4 days)."}</div>`;
+        list.append(card);
+      }
+      card.querySelector("button.real").onclick = () => save(e, true, card);
+      card.querySelector("button.false").onclick = () => save(e, false, card);
+    }
+  }
+  progress();
+}
+load();
+</script>
+</body>
+</html>

@@ -16,26 +16,33 @@ Endpoints:
 - /anomalies/events     flag events of the last days, with your verdicts so far
 - /anomalies/{event_id}/feedback   mark an event real (true) or not (false), with a note
 - /anomalies/precision  per kind: events raised, reviewed, share judged real
+- /review    a page to judge a batch of events on a map (make the batch first with
+             flows/review_sample.py)
 - /health    which model versions are loaded
 
 Runs on the owner's laptop only (no public hosting: $0 budget). Reads R2 like the pipelines.
 """
 
+import json
 from datetime import UTC, datetime, timedelta
 from functools import cache
+from pathlib import Path
 from typing import Annotated, Any
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from flightops.duck import connect
 from flightops.features.predep import HISTORY_KEY
 from flightops.flows.predict_live import DATASET as PREDICTIONS
+from flightops.flows.review_sample import BATCH
 from flightops.live import feedback
 from flightops.live.anomalies import NOW_KEY
 from flightops.live.lookup import BadQueryError, FlightQuery, PredepLookup
+from flightops.models.anomaly.rules import ALARM_SEVERITIES
 from flightops.storage import LakeStorage
 
 app = FastAPI(title="Flight Ops", description="Delay predictions (runs locally)")
@@ -167,10 +174,15 @@ def anomalies_now() -> list[dict[str, Any]]:
 def anomaly_events(
     days: Annotated[int, Query(ge=1, le=14)] = 2,
     kind: Annotated[str | None, Query(examples=["diversion"])] = None,
+    include_info: bool = False,
 ) -> list[dict[str, Any]]:
+    """Alarms of the last days; include_info adds the records that aren't alarms (single
+    planes holding, losses with no warning sign)."""
     events = feedback.recent_events(lake(), days)
     if events.empty:
         return []
+    if not include_info:
+        events = events[events["severity"].isin(ALARM_SEVERITIES)]
     if kind:
         events = events[events["kind"] == kind]
     verdicts = feedback.labels(lake())
@@ -199,3 +211,20 @@ def anomaly_precision() -> list[dict[str, Any]]:
     if events.empty:
         return []
     return _records(feedback.precision(events, feedback.labels(lake())))
+
+
+@app.get("/review", response_class=HTMLResponse)
+def review_page() -> str:
+    return (Path(__file__).parent / "review.html").read_text()
+
+
+@app.get("/review/batch")
+def review_batch() -> dict[str, Any]:
+    if not BATCH.exists():
+        raise HTTPException(status_code=404, detail="no batch yet: run flows/review_sample.py")
+    batch: dict[str, Any] = json.loads(BATCH.read_text())
+    verdicts = feedback.labels(lake())
+    done = {} if verdicts.empty else dict(zip(verdicts["event_id"], verdicts["real"], strict=True))
+    for event in batch["events"]:
+        event["real"] = bool(done[event["event_id"]]) if event["event_id"] in done else None
+    return batch
