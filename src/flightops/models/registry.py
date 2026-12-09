@@ -48,7 +48,11 @@ def _pyfunc_class() -> type:
             }
             self.categorical: list[str] = spec["categorical"]
             self.model = QuantileModel(
-                spec["features"], boosters, spec["shifts"], spec["band_edges"]
+                spec["features"],
+                boosters,
+                spec["shifts"],
+                spec["band_edges"],
+                spec.get("floors", []),  # versions before Dec 2026 have none
             )
 
         def predict(self, context: Any, model_input: pd.DataFrame, params: Any = None) -> Any:
@@ -131,6 +135,7 @@ def register(
             "quantiles": list(model.boosters),
             "shifts": model.shifts,
             "band_edges": model.band_edges,
+            "floors": model.floors,
         }
         Path(tmp, "spec.json").write_text(json.dumps(spec, indent=2))
         artifacts["spec"] = str(Path(tmp, "spec.json"))

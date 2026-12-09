@@ -29,6 +29,14 @@ FEATURE_GROUPS: dict[str, list[str]] = {
         "minutes_flown", "takeoff_known", "route_air_min", "route_flights_3m",
         "route_remaining_min", "expected_dest_flights",
     ],
+    # the latest report at the expected destination (same rules as the pre-departure model).
+    # Measured Dec 2026, test Dec 2-7 (OpenSky), same training days with and without: P50
+    # 6.66 -> 6.54 min; moments heading into a thunderstorm 12.42 -> 10.99, their P10-P90
+    # range holding the landing 56% -> 73%; low cloud/fog 6.95 -> 6.71, snow 7.15 -> 6.69.
+    "weather": [
+        "dest_wx_age_min", "dest_flight_category", "dest_category_change_3h",
+        "dest_thunderstorm", "dest_snow_or_ice", "dest_wind_kt", "dest_gust_kt",
+    ],
 }  # fmt: skip
 
 # Destination traffic (landings in the last hour vs normal, planes airborne towards it) is in
@@ -49,9 +57,12 @@ CATEGORICAL = ["carrier", "origin", "dest"]
 # sooner" was tried (Nov 23 2026: monotone distance + Huber P50) and made the last 15 minutes
 # much worse (P50 error 2.82 -> 4.12 min): to line up with the runway, planes often fly away
 # from the airport (the downwind leg) shortly before landing, so the rule is wrong near the
-# airport. Overall 6.31 -> 6.58. Directions return with destination weather (a storm there
-# must never make a landing sooner).
+# airport. Overall 6.31 -> 6.58. A storm at the destination must never make a landing sooner:
+# unconstrained, it did for 4.1% of moments (worst 9 min); a constrained (Huber) P50 cost
+# 6.54 -> 7.26 min overall (Dec 2026), so the rule is a floor applied after the prediction
+# instead (predep.QuantileModel.floors). Snow has no rule: its effect is small either way.
 MONOTONE: dict[str, int] = {}
+FLOORS = ["dest_thunderstorm"]
 MAX_ROUNDS = 1000
 # kept for slicing the scores, never inputs
 EXTRA = ["feed", "date", "dest_guess_right"]

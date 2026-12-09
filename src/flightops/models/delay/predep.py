@@ -53,8 +53,27 @@ class QuantileModel:
     # means a single band (the same shift for every row).
     shifts: dict[str, list[float]] = field(default_factory=dict)
     band_edges: list[float] = field(default_factory=list)
+    # Warning inputs (0/1) that may only ever delay: for a row where one is set, the prediction
+    # is never earlier than the same row's with it cleared (the clear row's whole prediction is
+    # used when its P50 is later). A guarantee after the fact, for models that can't be trained
+    # with a monotone constraint without losing accuracy: in-flight, a Huber P50 constrained on
+    # destination storms cost 6.54 -> 7.26 min (Dec 2026), the floor ~nothing. Exact for one
+    # input; with several, flipping one could still lower a row another already floored.
+    floors: list[str] = field(default_factory=list)
 
     def predict(self, rows: pd.DataFrame, calibrated: bool = True) -> pd.DataFrame:
+        predicted = self._predict(rows, calibrated)
+        for feature in self.floors:
+            warned = pd.to_numeric(rows[feature], errors="coerce").fillna(0).to_numpy() > 0
+            if not warned.any():
+                continue
+            clear = self._predict(rows[warned].assign(**{feature: 0.0}), calibrated)
+            later = clear["p50"].to_numpy() > predicted.loc[warned, "p50"].to_numpy()
+            index = clear.index[later]
+            predicted.loc[index] = clear.loc[index, predicted.columns]
+        return predicted
+
+    def _predict(self, rows: pd.DataFrame, calibrated: bool) -> pd.DataFrame:
         predicted = pd.DataFrame(
             {
                 name: np.asarray(booster.predict(rows[self.features]))
@@ -91,6 +110,7 @@ def train(
     monotone: dict[str, int] | None = None,
     huber_delta: float = 10.0,
     max_rounds: int = MAX_ROUNDS,
+    floors: list[str] | None = None,
 ) -> QuantileModel:
     """`monotone` forces a direction on inputs of the P50, e.g. {"dest_thunderstorm": 1}:
     raising it can never lower the P50 (-1: never raise it). The promotion gates' behaviour
@@ -131,7 +151,9 @@ def train(
             valid_sets=[valid_set],
             callbacks=[lgb.early_stopping(PATIENCE, verbose=False)],
         )
-    model = QuantileModel(features, boosters, band_edges=list(calibration_bands or []))
+    model = QuantileModel(
+        features, boosters, band_edges=list(calibration_bands or []), floors=list(floors or [])
+    )
     model.shifts = calibrate(model, valid_rows, quantiles, label)
     return model
 

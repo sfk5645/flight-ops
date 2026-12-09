@@ -98,8 +98,14 @@ SPECS = {
         label=inflight.LABEL,
         date_column="date",
         segments=["dest", "carrier"],
-        # no forced directions yet (see inflight.MONOTONE); destination weather will add one
-        behaviours=[],
+        # inflight.FLOORS; no other forced direction (see inflight.MONOTONE)
+        behaviours=[
+            gates.Behaviour(
+                "thunderstorm at the destination never makes the landing sooner",
+                lambda r: r["dest_thunderstorm"] == 0,
+                _set("dest_thunderstorm", 1.0),
+            ),
+        ],
         load=_load_inflight,
     ),
 }

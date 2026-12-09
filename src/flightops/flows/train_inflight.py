@@ -160,6 +160,7 @@ def main() -> None:
         categorical=inflight.CATEGORICAL,
         calibration_bands=inflight.CALIBRATION_BANDS,
         monotone=inflight.MONOTONE,
+        floors=inflight.FLOORS,
         max_rounds=inflight.MAX_ROUNDS,
     )
     log.info(

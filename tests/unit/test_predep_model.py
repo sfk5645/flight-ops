@@ -106,6 +106,26 @@ def test_monotone_inputs_never_move_the_prediction_the_wrong_way() -> None:
     assert (np.diff(p50) >= -1e-9).all()
 
 
+def test_a_warning_floor_never_lets_the_warning_make_it_earlier() -> None:
+    # in the data a storm comes with *shorter* times when z is high (a quirk to unlearn)
+    rng = np.random.default_rng(7)
+    frame = pd.DataFrame({"storm": rng.integers(0, 2, 6000).astype(float),
+                          "z": rng.uniform(0, 1, 6000)})  # fmt: skip
+    frame[LABEL] = 20 * frame["z"] + np.where(frame["z"] > 0.5, -8, 5) * frame["storm"]
+    free = predep.train(frame[:5000], frame[5000:], ["storm", "z"])
+    floored = predep.train(frame[:5000], frame[5000:], ["storm", "z"], floors=["storm"])
+    clear = pd.DataFrame({"storm": 0.0, "z": np.linspace(0, 1, 50)})
+    stormy = clear.assign(storm=1.0)
+    assert (free.predict(stormy)["p50"] < free.predict(clear)["p50"] - 1).any()
+    diff = floored.predict(stormy)["p50"] - floored.predict(clear)["p50"]
+    assert (diff >= -1e-9).all()
+    # where the storm adds time, the floor leaves the prediction alone
+    low = clear["z"] < 0.4
+    assert (diff[low] > 3).all()
+    p = floored.predict(stormy)
+    assert ((p["p10"] <= p["p50"]) & (p["p50"] <= p["p90"])).all()
+
+
 def test_breakdown_shares_add_up_and_concentration_is_sorted() -> None:
     from flightops.models.delay import breakdown
 
