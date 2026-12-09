@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live Flight Map</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root { --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #5d6675; --line: #dde1e7;
+          --alarm: #d12f2f; --recent: #e07b00; --info: #8a93a3; --plane: #2d5bd3; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171c; --card: #1d2128; --text: #e6e9ee; --muted: #9aa3b2; --line: #2e343d; }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+               font: 14px/1.4 system-ui, -apple-system, sans-serif; }
+  .wrap { display: flex; height: 100%; }
+  #map { flex: 1; min-width: 0; }
+  aside { width: 340px; overflow-y: auto; border-left: 1px solid var(--line); padding: 12px;
+          background: var(--card); }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  h2 { font-size: 14px; margin: 16px 0 6px; }
+  .muted { color: var(--muted); }
+  .item { padding: 7px 8px; border: 1px solid var(--line); border-radius: 6px; margin: 6px 0;
+          cursor: pointer; }
+  .item:hover { border-color: var(--plane); }
+  .item b { display: block; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px;
+         vertical-align: middle; }
+  label { display: block; margin: 3px 0; cursor: pointer; }
+  @media (max-width: 720px) {
+    .wrap { flex-direction: column; }
+    #map { height: 60vh; flex: none; }
+    aside { width: auto; border-left: 0; border-top: 1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="map"></div>
+  <aside>
+    <h1>Live flight map</h1>
+    <div id="updated" class="muted">Loading…</div>
+    <h2>Show</h2>
+    <label><input type="checkbox" id="show-planes" checked> <i class="dot" style="background:var(--plane)"></i>Planes with a landing prediction (<span id="n-planes">0</span>)</label>
+    <label><input type="checkbox" id="show-alarms" checked> <i class="dot" style="background:var(--alarm)"></i>Alarms now (<span id="n-now">0</span>)</label>
+    <label><input type="checkbox" id="show-recent" checked> <i class="dot" style="background:var(--recent)"></i>Alarms in the last 3 hours (<span id="n-recent">0</span>)</label>
+    <label><input type="checkbox" id="show-info"> <i class="dot" style="background:var(--info)"></i>Routine records now (<span id="n-info">0</span>)</label>
+    <h2>Alarms</h2>
+    <div id="list" class="muted">None right now.</div>
+    <p class="muted" style="font-size:12px">Refreshes every 5 minutes, after each pipeline run. Click an alarm to zoom to it.</p>
+  </aside>
+</div>
+<script>
+const NAMES = { airport_holding: "Planes holding at an airport", airport_slowdown: "Airport slowdown",
+  diversion: "Diversion", return: "Return to origin", emergency: "Emergency squawk",
+  holding: "Holding", signal_lost: "Signal lost", unusual_track: "Unusual track",
+  off_prediction: "Landed outside predicted range" };
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const hhmm = t => t ? new Date(t).toISOString().slice(11, 16) + " UTC" : "";
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+const map = L.map("map", { preferCanvas: true, worldCopyJump: true }).setView([38, -40], 3);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+  { maxZoom: 12, attribution: "© OpenStreetMap" }).addTo(map);
+const layers = { planes: L.layerGroup(), alarms: L.layerGroup(), recent: L.layerGroup(), info: L.layerGroup() };
+const toggles = { planes: "show-planes", alarms: "show-alarms", recent: "show-recent", info: "show-info" };
+for (const [k, id] of Object.entries(toggles)) {
+  const box = document.getElementById(id);
+  const sync = () => box.checked ? layers[k].addTo(map) : layers[k].remove();
+  box.onchange = sync; sync();
+}
+
+function flagMarker(f, color, radius) {
+  const where = f.airport ? ` · ${esc(f.airport)}` : "";
+  return L.circleMarker([f.latitude, f.longitude], { radius, color, weight: 2, fillColor: color, fillOpacity: 0.55 })
+    .bindPopup(`<b>${esc(NAMES[f.kind] || f.kind)}</b>${where}<br>${esc(f.callsign || "")}
+      <div>${esc(f.detail)}</div><div class="muted">since ${hhmm(f.first_seen)}</div>`);
+}
+
+async function load() {
+  const r = await fetch("/map/data");
+  if (!r.ok) { document.getElementById("updated").textContent = "Could not load: " + r.status; return; }
+  const d = await r.json();
+  Object.values(layers).forEach(l => l.clearLayers());
+
+  for (const p of d.planes) {
+    const [lat, lon, callsign, origin, dest, alt, mins] = p;
+    L.circleMarker([lat, lon], { radius: 2.5, stroke: false, fillColor: css("--plane"), fillOpacity: 0.7 })
+      .bindTooltip(`${esc(callsign)} ${esc(origin)}→${esc(dest)} · ${alt.toLocaleString()} m · lands in ~${mins} min`)
+      .addTo(layers.planes);
+  }
+  const alarmsNow = d.now.filter(f => f.severity !== "info" && f.latitude != null);
+  const infoNow = d.now.filter(f => f.severity === "info" && f.latitude != null);
+  alarmsNow.forEach(f => flagMarker(f, css("--alarm"), f.severity === "high" ? 10 : 8).addTo(layers.alarms));
+  d.recent.forEach(f => flagMarker(f, css("--recent"), 7).addTo(layers.recent));
+  infoNow.forEach(f => flagMarker(f, css("--info"), 5).addTo(layers.info));
+
+  document.getElementById("n-planes").textContent = d.planes.length.toLocaleString();
+  document.getElementById("n-now").textContent = alarmsNow.length;
+  document.getElementById("n-recent").textContent = d.recent.length;
+  document.getElementById("n-info").textContent = infoNow.length;
+  document.getElementById("updated").textContent =
+    "Data from " + hhmm(d.predicted_at) + " · page checked " + hhmm(d.made_at);
+
+  const items = [...alarmsNow.map(f => ({ f, when: "now" })), ...d.recent.map(f => ({ f, when: "earlier" }))];
+  const list = document.getElementById("list");
+  list.innerHTML = items.length ? "" : "None right now.";
+  for (const { f, when } of items) {
+    const div = document.createElement("div");
+    div.className = "item";
+    div.innerHTML = `<b><i class="dot" style="background:${when === "now" ? css("--alarm") : css("--recent")}"></i>${esc(NAMES[f.kind] || f.kind)}</b>
+      <span>${esc(f.callsign || f.airport || "")}</span> <span class="muted">· ${hhmm(f.first_seen)}</span>
+      <div class="muted">${esc(f.detail)}</div>`;
+    div.onclick = () => map.flyTo([f.latitude, f.longitude], 8);
+    list.append(div);
+  }
+}
+load();
+setInterval(load, 5 * 60 * 1000);
+</script>
+</body>
+</html>

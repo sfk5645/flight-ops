@@ -19,6 +19,8 @@ Endpoints:
 - /review    a page to judge a batch of events on a map (make the batch first with
              flows/review_sample.py)
 - /health    which model versions are loaded
+- /map       live map: current alarms and routine records, recent alarms, every tracked plane;
+             refreshes every 5 minutes (JSON at /map/data)
 - /status    is everything working? data freshness, live accuracy per day, alarms per day,
              shadow mode (JSON at /status/data; cached 5 minutes)
 
@@ -104,13 +106,8 @@ def _taxi_in(airport: str) -> float | None:
     return None if row is None or row[0] is None else float(row[0])
 
 
-@app.get("/inflight")
-def predict_inflight(
-    callsign: Annotated[str, Query(examples=["DAL1184"])],
-    arrival: Annotated[
-        datetime | None, Query(description="scheduled arrival, local time (optional)")
-    ] = None,
-) -> dict[str, Any]:
+def _newest_predictions() -> pd.DataFrame:
+    """The newest predict_live run's rows (every tracked plane in the air)."""
     now = datetime.now(UTC)
     keys: list[str] = []
     for day in (now.date(), now.date() - timedelta(days=1)):
@@ -119,7 +116,18 @@ def predict_inflight(
             break
     if not keys:
         raise HTTPException(status_code=503, detail="no live predictions yet")
-    table = lake().read_parquet(keys[-1]).to_pandas()
+    table: pd.DataFrame = lake().read_parquet(keys[-1]).to_pandas()
+    return table
+
+
+@app.get("/inflight")
+def predict_inflight(
+    callsign: Annotated[str, Query(examples=["DAL1184"])],
+    arrival: Annotated[
+        datetime | None, Query(description="scheduled arrival, local time (optional)")
+    ] = None,
+) -> dict[str, Any]:
+    table = _newest_predictions()
     match = table[table["callsign"].str.strip().str.upper() == callsign.strip().upper()]
     if match.empty:
         raise HTTPException(
@@ -250,3 +258,58 @@ def status_data() -> dict[str, Any]:
 @app.get("/status", response_class=HTMLResponse)
 def status_page() -> str:
     return (Path(__file__).parent / "status.html").read_text()
+
+
+RECENT_ALARMS = timedelta(hours=3)
+
+
+@app.get("/map/data")
+def map_data() -> dict[str, Any]:
+    """Current flags (latest 5-minute run), alarms seen in the last RECENT_ALARMS, and the
+    newest prediction for every tracked plane in the air."""
+    now = datetime.now(UTC)
+    flags = lake().read_parquet(NOW_KEY).to_pandas() if lake().exists(NOW_KEY) else pd.DataFrame()
+    current = set(flags["event_id"]) if len(flags) else set()
+    events = feedback.recent_events(lake(), 1)
+    recent = pd.DataFrame()
+    if len(events):
+        events = events.drop_duplicates("event_id", keep="last")
+        last = pd.to_datetime(events["last_seen"], utc=True)
+        recent = events[
+            events["severity"].isin(ALARM_SEVERITIES)
+            & (last >= now - RECENT_ALARMS)
+            & ~events["event_id"].isin(current)
+            & events["latitude"].notna()
+        ]
+    columns = ["event_id", "kind", "severity", "callsign", "airport", "latitude", "longitude",
+               "altitude_m", "detail", "first_seen"]  # fmt: skip
+    planes = _newest_predictions()
+    return {
+        "made_at": now.isoformat(),
+        "predicted_at": planes["predicted_at"].max().isoformat() if len(planes) else None,
+        "now": _records(flags[columns]) if len(flags) else [],
+        "recent": _records(recent.assign(last_seen=recent["last_seen"])[[*columns, "last_seen"]])
+        if len(recent)
+        else [],
+        "planes": _plane_rows(planes),
+    }
+
+
+def _plane_rows(planes: pd.DataFrame) -> list[list[Any]]:
+    """[lat, lon, callsign, origin, dest, altitude m, minutes to landing (P50)] per plane."""
+    planes = planes[planes["latitude"].notna() & planes["longitude"].notna()]
+    columns: list[pd.Series] = [
+        planes["latitude"].astype(float).round(3),
+        planes["longitude"].astype(float).round(3),
+        planes["callsign"].astype("string").str.strip(),
+        planes["origin"].astype("string"),
+        planes["dest"].astype("string"),
+        planes["altitude_m"].fillna(0).astype(float).round(0).astype(int),
+        planes["minutes_p50"].astype(float).round(0).astype(int),
+    ]
+    return [list(row) for row in zip(*(c.tolist() for c in columns), strict=True)]
+
+
+@app.get("/map", response_class=HTMLResponse)
+def map_page() -> str:
+    return (Path(__file__).parent / "map.html").read_text()
