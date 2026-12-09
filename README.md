@@ -44,20 +44,23 @@ In the last 15 minutes before landing the error is about 3 minutes. For planes h
 
 ```mermaid
 flowchart TB
-    src["Free data: OpenSky live positions · BTS monthly flights · airport weather"]
-    five["Every 5 min (GitHub Actions)<br/>snapshot → track flights → predict landings → flag anomalies"]
-    daily["Daily<br/>build yesterday's flights · grade predictions · drift and shadow checks"]
-    lake[("Cloudflare R2 Parquet lake<br/>bronze → silver → gold (dbt + DuckDB)")]
-    reg["MLflow registry on DagsHub<br/>champion / challenger"]
-    train["Training + release gates<br/>weekly in-flight · monthly pre-departure"]
-    app["Local web app (FastAPI)<br/>lookup · live map · alarms · status"]
-    watch["Hourly watchdog<br/>emails the owner if data stops"]
-    src --> five --> lake
-    lake --> daily --> lake
-    lake --> train --> reg
-    reg -->|champion and challenger| five
-    lake --> app
-    lake -.-> watch
+    A["Free data<br/>OpenSky live positions, BTS monthly flights, airport weather"]
+    B["Every 5 minutes, GitHub Actions<br/>snapshot, track flights, predict landings, flag anomalies"]
+    C["Cloudflare R2 Parquet lake<br/>bronze, silver, gold with dbt and DuckDB"]
+    D["Daily job<br/>build yesterday flights, grade predictions, drift and shadow checks"]
+    E["Training and release gates<br/>weekly in-flight, monthly pre-departure"]
+    F["MLflow registry on DagsHub<br/>champion and challenger"]
+    G["Local web app, FastAPI<br/>lookup, live map, alarms, status"]
+    H["Hourly watchdog<br/>emails the owner if data stops"]
+    A --> B
+    B --> C
+    C --> D
+    D --> C
+    C --> E
+    E --> F
+    F -- "models" --> B
+    C --> G
+    C -.-> H
 ```
 
 - **Lake:** Parquet in Cloudflare R2, in bronze (raw), silver (typed and validated, bad rows to quarantine) and gold (dbt models on DuckDB) layers. Every dataset keeps a rolling window, so the lake stays a fixed size (about 5 GB, under the 10 GB free tier).
