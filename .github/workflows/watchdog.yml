@@ -1,0 +1,39 @@
+name: watchdog
+
+# Hourly check that data is still flowing (flows/watchdog.py): snapshots, predictions, flags
+# and live weather under 20 minutes old, last night's daily outputs written, storage under
+# 8 GB. A failed run makes GitHub email the owner; the run's summary shows what is stale.
+# Started hourly by cron-job.org calling the workflow_dispatch API (docs/setup.md); GitHub's
+# own schedule is a backup only (it fired once in 16 hours for a 5-minute cron in Nov 2026).
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 */3 * * *"
+
+concurrency:
+  group: watchdog
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --no-dev
+
+      - name: Check that data is fresh
+        run: uv run python -m flightops.flows.watchdog

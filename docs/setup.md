@@ -12,7 +12,7 @@ a free alternative.
 | Cloudflare | R2 data lake | 0 | Yes (R2 free tier: 10 GB) |
 | Prefect Cloud | Flow run history | 3 | No |
 | OpenSky | Live positions | 3 | No. Read OpenSky's terms of use first |
-| cron-job.org | Starts the 5-minute and daily workflows on time | 3 | No |
+| cron-job.org | Starts the 5-minute, daily and hourly watchdog workflows on time | 3 | No |
 | DagsHub | MLflow tracking and registry | 4 | No |
 | Grafana Cloud | Pipeline dashboards and alerts | 7 | No |
 
@@ -101,6 +101,19 @@ Same token and headers as step 2, with:
 It builds the previous UTC day's `silver/tracked_flights` and `silver/track_points` files once
 every flight that took off that day has landed, then runs `prune_lake`. To rebuild a specific day, run the `daily`
 workflow by hand from the Actions tab and enter the date.
+
+### 4. Create the hourly watchdog job (cron-job.org)
+
+Same token and headers as step 2, with:
+- URL: `https://api.github.com/repos/sfk5645/flight-ops/actions/workflows/watchdog.yml/dispatches`
+- Schedule: every hour (any minute, e.g. :41)
+- Request body: `{"ref":"main"}`
+
+The `watchdog` workflow fails when data stops flowing (snapshots, predictions, flags or live
+weather over 20 minutes old, a daily output missing after 21:00 UTC, storage over 8 GB), and
+GitHub emails the owner about failed runs. Check that GitHub's emails for Actions are on:
+**Settings > Notifications > Actions > Notify me for failed workflows only** (email). The
+workflow also has a 3-hourly GitHub `schedule:` as a backup, in case cron-job.org itself stops.
 
 ## Backfilling in-flight training examples (adsb.lol)
 

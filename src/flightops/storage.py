@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
 import boto3
@@ -99,6 +100,16 @@ class LakeStorage:
                 return False
             raise
         return True
+
+    def last_modified(self, key: str) -> datetime | None:
+        """When the object was last written (None if it doesn't exist)."""
+        try:
+            response = self._client.head_object(Bucket=self.bucket, Key=key)
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
+                return None
+            raise
+        return response["LastModified"]
 
     def list_keys(self, prefix: str) -> list[str]:
         keys: list[str] = []
