@@ -1,42 +1,125 @@
 # flight-ops
 
-A side project for predicting US flight delays and spotting weird flight behavior from live ADS-B data.
+A side project that predicts US flight delays and spots unusual flight behavior from live ADS-B data, built end to end on free tiers: data pipelines, two production ML models with a release process, anomaly detection, and monitoring. It costs $0 a month to run.
 
-Before takeoff it predicts how late a flight will arrive, given the scheduled times from your booking. Once a plane is in the air, it predicts when it will land. Predictions are ranges instead of single numbers, since "probably 10–40 min late" is more useful than "23 min late". Historical data comes from the BTS on-time reports, and everything is stored as Parquet in Cloudflare R2.
+**What it does**
 
-Right now the historical pipeline is done: the last two years of US flights loaded and cleaned, plus an inferred timetable and each plane's sequence of flights. Live tracking runs every 5 minutes and turns positions into flights with takeoff and landing airports and times; checked against BTS, it finds 90% of US airline flights and its landing times are within 2 minutes for 99% of them (`docs/landing_validation.md`). The models come next. `docs/schedule_match_rate.md` explains why the app asks for scheduled times instead of guessing them.
+- **Before takeoff:** how late will this flight arrive? You enter the scheduled times from your booking; it predicts minutes late as a range (P10–P90), because "probably 10–40 min late" is more useful than "23 min late".
+- **In the air:** when will this plane land? Every 5 minutes, for every tracked plane heading to a US airport.
+- **Unusual flights:** emergencies, holding patterns, diversions, returns, lost signals, airport slowdowns, and flight paths a model finds rare, worldwide wherever receivers see planes.
 
-## Setup
+## Results
 
-You'll need [uv](https://docs.astral.sh/uv/) and an R2 bucket. Bucket setup is in `docs/setup.md`, and the keys go in a `.env` file.
+All numbers were measured on data the models never trained on. Details are in [`docs/model_card.md`](docs/model_card.md).
+
+**Pre-departure delay** (1 hour before departure, US domestic, test months Jun–Aug 2026, 1.8M flights)
+
+| Predictor | Typical error (P50) | Within 15 min | Range catches the answer |
+|---|---|---|---|
+| Always "on time" | 30.1 min | 50.1% | 78.2% |
+| Route + hour history | 29.2 min | 57.4% | 76.7% |
+| **LightGBM quantile model** | **25.3 min** | **59.5%** | **79.8%** |
+
+Even knowing the *actual* departure delay only gets you to about 10 minutes, so low 20s is a realistic target before takeoff.
+
+**Time to landing** (planes in the air, test days Dec 2–7 2026, 970k moments)
+
+| Predictor | Typical error (P50) | Within 5 min | Range catches the answer |
+|---|---|---|---|
+| Route's usual air time − time flown | 29.4 min | 29.8% | 71.3% |
+| Model v3 (current champion) | 6.9 min | 65.2% | 75.7% |
+| **Model v4 (+ destination weather, newer data)** | **6.5 min** | **67.0%** | **79.5%** |
+
+In the last 15 minutes before landing the error is about 3 minutes. For planes heading into a thunderstorm, v4 cuts the error from 12.5 to 11.0 minutes, and its range catches the landing 73% of the time instead of 53%. v4 is in shadow mode now (see below).
+
+**Tracking quality** (checked against official BTS records for three days in August 2026): our tracking finds 90% of US airline flights, and 98.7% of observed landing times are within 2 minutes of BTS's ([`docs/landing_validation.md`](docs/landing_validation.md)).
+
+**Unusual-flight alarms:** the first rules raised about 640 alarms a day, almost all noise. Tuning brought that to 58 a day (measured), and the latest round should roughly halve it again. Each round checked real cases first: planes parked at the gate sending one garbled position, signal gaps that were just receiver coverage, emergency codes followed by perfectly normal flights. Routine events are still recorded, just not raised as alarms. Precision from human review is being measured.
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph sources[Free data sources]
+        OS[OpenSky<br/>live positions]
+        BTS[BTS on-time<br/>monthly]
+        WX[Airport weather<br/>NOAA + Iowa Mesonet]
+    end
+    subgraph actions[GitHub Actions, started by cron-job.org]
+        F5[Every 5 min<br/>snapshot, track flights,<br/>predict landings, flag anomalies]
+        FD[Daily<br/>build yesterday's flights,<br/>grade predictions, drift check,<br/>shadow check, retention]
+        FH[Hourly<br/>watchdog]
+    end
+    subgraph lake[Cloudflare R2: Parquet lake]
+        B[bronze<br/>raw]
+        S[silver<br/>validated]
+        G[gold<br/>dbt + DuckDB]
+    end
+    subgraph ml[MLflow on DagsHub]
+        R[registry<br/>champion / challenger]
+    end
+    OS --> F5 --> B
+    WX --> F5
+    BTS --> B
+    B --> S --> G
+    G -->|train| R
+    R -->|champion + challenger| F5
+    F5 --> S
+    S --> FD --> G
+    FH -.->|email on failure| Owner((owner))
+    S --> API[Local FastAPI<br/>lookup, live map,<br/>status, alarm review]
+    G --> API
+```
+
+- **Lake:** Parquet in Cloudflare R2, in bronze (raw), silver (typed and validated, bad rows to quarantine) and gold (dbt models on DuckDB) layers. Every dataset keeps a rolling window, so the lake stays a fixed size (about 5 GB, under the 10 GB free tier).
+- **Tracking:** 5-minute OpenSky snapshots become flights: takeoff and landing detection, airport matching (including landings inferred when a plane drops out of coverage), and callsign → airline mapping.
+- **Models:** LightGBM quantile regression for P10/P50/P90, with the range calibrated per horizon on validation data. Training rows are built in dbt, and every input is point-in-time: a dbt test recomputes sampled rows from scratch, and it fails when a leak is deliberately introduced.
+- **Training/serving parity:** live inputs are computed by separate code, so parity checks replay past moments through the live code and compare them with training rows input by input.
+
+### Releasing a model
+
+1. **Gates:** a new version must beat both baselines and the current champion; keep its range between 75 and 85%; not make any top-20 airport or airline more than 2 minutes worse; pass common-sense tests (a destination thunderstorm never makes a landing *earlier*); match the serving signature; and score 10,000 rows in under a minute.
+2. **Shadow mode:** the challenger predicts live next to the champion for 7 days. Only the champion's predictions are used, and both are graded against real landings every evening.
+3. **Promote or roll back** with one command. A practice challenger failed shadow mode in December (worse in the last 15 minutes before landing) and never reached users, which is the point.
+
+### Monitoring
+
+- **Watchdog (hourly):** checks that every pipeline step is still writing fresh data and that storage is under 8 GB. If not, the run fails and GitHub emails the owner.
+- **Live accuracy (daily):** yesterday's predictions graded against observed landings, by minutes to landing and by whether the destination guess was right.
+- **Drift (daily):** PSI of live inputs against the training data, so a shifted world shows up before accuracy drops.
+- **Status page and live map:** local pages over the same data.
+
+## Running it
+
+You'll need [uv](https://docs.astral.sh/uv/) and an R2 bucket. Setup for every service is in [`docs/setup.md`](docs/setup.md); keys go in a `.env` file.
 
 ```bash
 uv sync
 uv run pytest
-```
 
-## Loading the data
-
-```bash
+# historical data and the dbt tables (safe to re-run)
 uv run --env-file .env python -m flightops.flows.bts_history --start 2024-09 --end 2026-08
 uv run --env-file .env dbt build --project-dir dbt --profiles-dir dbt
+
+# the local API: flight lookup, /map, /status (http://localhost:8000)
+uv run --env-file .env uvicorn flightops.api:app --port 8000
 ```
 
-The first command downloads the monthly BTS files and cleans them up. The second builds the tables the models will use and runs the data tests. Both are fine to re-run.
+## Known limitations
 
-The lake only keeps a rolling window (24 months of BTS, a few days of raw positions), so it stays the same size over time. To clear out anything older:
-
-```bash
-uv run --env-file .env python -m flightops.flows.prune_lake --dry-run
-uv run --env-file .env python -m flightops.flows.prune_lake
-```
+- **No live schedule feed.** Minutes late needs the scheduled times you enter. Guessing them from BTS was right within 5 minutes only 8% of the time ([`docs/schedule_match_rate.md`](docs/schedule_match_rate.md)).
+- **The in-flight model guesses the destination** from where the same flight number usually goes. When the guess is wrong (about 4% of the time), predictions are off by about 35 minutes. This is the largest remaining error.
+- **Coverage:** ADS-B is thin over oceans and at small regional airports; signal-loss alarms only fire where planes are normally tracked.
+- **5-minute batches, not streaming**, and no public demo: the API runs locally to stay at $0.
+- **Rolling windows:** raw positions are kept 3 days, daily results 90 days, BTS 24 months.
 
 ## Layout
 
-- `src/flightops/` - ingestion, cleaning, pipelines
-- `dbt/` - final tables and data tests
-- `tests/` - unit and integration tests
-- `docs/` - setup and findings
+- `src/flightops/`: ingestion, cleaning, tracking, features, models, live scoring, anomaly rules, monitoring, flows
+- `dbt/`: gold tables and data tests, including the point-in-time tests
+- `tests/`: unit tests
+- `docs/`: setup, model card, validation write-ups
+- `.github/workflows/`: CI and the 5-minute, daily, hourly and manual pipelines
 
 ## Data sources
 
@@ -45,4 +128,6 @@ uv run --env-file .env python -m flightops.flows.prune_lake
 - Live aircraft positions: [The OpenSky Network](https://opensky-network.org), used under its terms for non-profit research and education. Matthias Schäfer, Martin Strohmeier, Vincent Lenders, Ivan Martinovic and Matthias Wilhelm. "Bringing up OpenSky: A large-scale ADS-B sensor network for research". In *Proceedings of the 13th IEEE/ACM International Symposium on Information Processing in Sensor Networks (IPSN)*, pages 83–94, April 2014.
 - Airport weather history: [Iowa Environmental Mesonet](https://mesonet.agron.iastate.edu/), Iowa State University (ASOS/METAR archive)
 - Live airport weather: [NOAA Aviation Weather Center](https://aviationweather.gov/) (current METARs)
-- Historical aircraft positions (landing validation): [adsb.lol](https://adsb.lol) daily history, [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/)
+- Historical aircraft positions (landing validation and training backfill): [adsb.lol](https://adsb.lol) daily history, [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/)
+
+No aircraft identifiers from OpenSky appear in this repository or its documentation.
