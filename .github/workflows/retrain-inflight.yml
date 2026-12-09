@@ -1,0 +1,58 @@
+name: retrain-inflight
+
+# Weekly, after Monday's daily job: retrain the in-flight landing model when it is due
+# (flows/retrain_check.py: no challenger waiting for its shadow verdict, and 14+ new tracked
+# days since the champion's test days). A new version that passes every gate becomes the
+# challenger, which starts its 7-day shadow run; promotion stays a deliberate step
+# (flows/release.py). Nothing is promoted to champion here.
+# Measured Dec 2026 on a laptop: training set 4 min / 4.8 GB, training 11 min / 5.5 GB.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 22 * * 1"
+
+concurrency:
+  group: retrain-inflight
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  retrain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+      MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
+      MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --no-dev
+
+      - name: Is a retrain due?
+        id: check
+        run: uv run python -m flightops.flows.retrain_check
+
+      - name: Rebuild the in-flight training set (with its point-in-time test)
+        if: steps.check.outputs.retrain == 'true'
+        run: |
+          uv run dbt run --project-dir dbt --profiles-dir dbt --select staging
+          uv run dbt build --project-dir dbt --profiles-dir dbt --select inflight_training_set
+
+      - name: Train and register a new version
+        if: steps.check.outputs.retrain == 'true'
+        run: uv run python -m flightops.flows.train_inflight --register
+
+      - name: Run the gates; a version that passes becomes the challenger
+        if: steps.check.outputs.retrain == 'true'
+        run: uv run python -m flightops.flows.evaluate_model --model inflight-landing --version latest --promote

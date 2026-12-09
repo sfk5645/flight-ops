@@ -14,6 +14,7 @@ champions change through the release process (shadow mode for in-flight), never 
 import argparse
 import logging
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -178,13 +179,18 @@ def evaluate(name: str, version: str) -> tuple[list[gates.Gate], str | None]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", choices=sorted(SPECS), required=True)
-    parser.add_argument("--version", required=True)
+    parser.add_argument(
+        "--version", required=True, help="a version number, or 'latest' (the newest registered)"
+    )
     parser.add_argument("--promote", action="store_true", help="set aliases if every gate passes")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     import mlflow
 
+    if args.version == "latest":
+        versions = mlflow.MlflowClient().search_model_versions(f"name='{args.model}'")
+        args.version = str(max(int(v.version) for v in versions))
     results, champion = evaluate(args.model, args.version)
     print(f"## Gates: {args.model} version {args.version}\n")
     print(
@@ -213,6 +219,8 @@ def main() -> None:
         if champion is None and not _has_champion(client, args.model):
             client.set_registered_model_alias(args.model, "champion", args.version)
             print(f"No champion existed: version {args.version} is now the champion.")
+    if not passed:
+        sys.exit(1)  # so an automated retrain that fails its gates shows as a failed run
 
 
 def _has_champion(client: object, name: str) -> bool:
