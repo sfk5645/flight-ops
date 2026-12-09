@@ -58,6 +58,12 @@ jobs:
           DAY: ${{ inputs.date }}
         run: uv run python -m flightops.flows.track_anomalies ${DAY:+--date "$DAY"}
 
+      - name: Check the live in-flight inputs for drift from the training data
+        continue-on-error: true
+        env:
+          DAY: ${{ inputs.date }}
+        run: uv run python -m flightops.flows.drift_check ${DAY:+--date "$DAY"}
+
       - name: Check the in-flight challenger's shadow mode
         if: env.HAS_MLFLOW == 'true'
         continue-on-error: true

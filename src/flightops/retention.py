@@ -66,6 +66,9 @@ DAILY_RULES: dict[str, int] = {
     "silver/inflight_predictions/": 4,
     "silver/inflight_predictions_daily/": 30,
     "silver/inflight_shadow/": 4,
+    # hourly samples of live in-flight inputs (~2 MB a day) and the daily drift scores
+    "silver/inflight_inputs/": 14,
+    "gold/inflight_drift/": 90,
     # pre-departure lookups (features/predep.py): caches rebuilt per tracked day
     "silver/recent_legs/": 3,
     "silver/traffic_normal/": 3,

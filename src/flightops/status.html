@@ -52,6 +52,12 @@
   80%, gates accept 75–85%). <b>4 h+ in range</b>: the same for planes 4+ hours from landing.
   <b>Wrong destination</b>: moments where the usual-destination guess was wrong.</p>
 
+  <h2>Input drift: is the live world still like the training data?</h2>
+  <div class="card" id="drift"></div>
+  <p class="note muted">PSI per input, yesterday's hourly live samples vs the training data:
+  under 0.1 stable, 0.1–0.2 worth watching, over 0.2 drifted. Weather inputs swing with the
+  day's weather, so they are listed apart. A sudden jump matters more than the level.</p>
+
   <h2>Unusual-flight alarms per day</h2>
   <div class="card"><table id="alarms"></table></div>
   <p class="note muted">Alarms only; routine records (single planes holding, signal gaps with no
@@ -94,6 +100,20 @@ function render(r) {
       <td class="num">${pct(a.within_5)}</td><td class="num ${inRange(a.coverage)}">${pct(a.coverage)}</td>
       <td class="num ${inRange(a.coverage_240_plus)}">${pct(a.coverage_240_plus)}</td>
       <td class="num">${pct(a.dest_guess_wrong)}</td></tr>`).join("");
+
+  const d = r.drift;
+  const cls = st => st === "stable" ? "good" : st === "watch" ? "warn" : "bad";
+  const driftRows = rows => rows.map(x => `<tr><td>${esc(x.feature)}</td>
+    <td class="num">${x.psi.toFixed(3)}</td><td class="${cls(x.status)}">${esc(x.status)}</td></tr>`).join("");
+  document.getElementById("drift").innerHTML = !d
+    ? `<span class="muted">No drift check yet: the first runs with the daily job after a full day of live samples.</span>`
+    : `<div class="muted note">${esc(d.date)}, ${d.live_rows.toLocaleString()} live samples.
+       Model inputs drifted: <b>${d.inputs.filter(x => x.group !== "weather" && x.status === "drifted").length}</b>,
+       worth watching: <b>${d.inputs.filter(x => x.group !== "weather" && x.status === "watch").length}</b>.</div>
+       <table><tr><th>Input</th><th class="num">PSI</th><th>Status</th></tr>
+       ${driftRows(d.inputs.filter(x => x.group !== "weather"))}
+       <tr><td colspan="3" class="muted"><b>Weather</b> (varies with the day's weather)</td></tr>
+       ${driftRows(d.inputs.filter(x => x.group === "weather"))}</table>`;
 
   const al = r.alarms;
   const total = al.days.map((_, i) => Object.values(al.kinds).reduce((t, v) => t + v[i], 0));

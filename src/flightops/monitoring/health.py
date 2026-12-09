@@ -4,7 +4,8 @@
 - accuracy: the in-flight model's live scores per graded day (gold/inflight_live_scores, made
   by the daily job), for the champion and, in shadow mode, the challenger;
 - alarms: unusual-flight alarms per day and kind (info records counted apart);
-- shadow: the challenger's version and its shadow check result (MLflow tags), if one exists.
+- shadow: the challenger's version and its shadow check result (MLflow tags), if one exists;
+- drift: the newest daily input drift check (monitoring/drift.py, gold/inflight_drift).
 
 Computed on request (a few seconds) rather than stored: nothing here is new data.
 """
@@ -17,7 +18,7 @@ import pandas as pd
 from flightops.live import feedback
 from flightops.live.grading import scores_key
 from flightops.models.anomaly.rules import ALARM_SEVERITIES
-from flightops.monitoring import freshness
+from flightops.monitoring import drift, freshness
 from flightops.storage import LakeStorage
 
 ACCURACY_DAYS = 14
@@ -104,6 +105,20 @@ def shadow() -> dict[str, Any]:
         return {"error": f"model registry unavailable: {type(error).__name__}"}
 
 
+def latest_drift(lake: LakeStorage, now: datetime, days: int = 7) -> dict[str, Any] | None:
+    """The newest day's drift rows, or None when there is none in the last `days`."""
+    for n in range(1, days + 1):
+        key = drift.drift_key((now - timedelta(days=n)).date())
+        if lake.exists(key):
+            rows = lake.read_parquet_many([key]).to_pandas()
+            return {
+                "date": str(rows["date"].iloc[0]),
+                "live_rows": int(rows["live_rows"].iloc[0]),
+                "inputs": rows[["feature", "group", "psi", "status"]].to_dict("records"),
+            }
+    return None
+
+
 def report(lake: LakeStorage, now: datetime) -> dict[str, Any]:
     checks = freshness.evaluate(freshness.gather(lake, now))
     return {
@@ -112,4 +127,5 @@ def report(lake: LakeStorage, now: datetime) -> dict[str, Any]:
         "accuracy": accuracy(lake, now),
         "alarms": alarms(lake),
         "shadow": shadow(),
+        "drift": latest_drift(lake, now),
     }
