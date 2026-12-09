@@ -8,6 +8,10 @@ A side project that predicts US flight delays and spots unusual flight behavior 
 - **In the air:** when will this plane land? Every 5 minutes, for every tracked plane heading to a US airport.
 - **Unusual flights:** emergencies, holding patterns, diversions, returns, lost signals, airport slowdowns, and flight paths a model finds rare, worldwide wherever receivers see planes.
 
+| Flight lookup | Live map | Status |
+|---|---|---|
+| ![Flight lookup: predicted minutes late with a range and the reasons](docs/images/lookup.png) | ![Live map of tracked planes](docs/images/map.png) | ![Status page: data freshness and model release](docs/images/status.png) |
+
 ## Results
 
 All numbers were measured on data the models never trained on. Details are in [`docs/model_card.md`](docs/model_card.md).
@@ -39,36 +43,21 @@ In the last 15 minutes before landing the error is about 3 minutes. For planes h
 ## How it works
 
 ```mermaid
-flowchart LR
-    subgraph sources[Free data sources]
-        OS[OpenSky<br/>live positions]
-        BTS[BTS on-time<br/>monthly]
-        WX[Airport weather<br/>NOAA + Iowa Mesonet]
-    end
-    subgraph actions[GitHub Actions, started by cron-job.org]
-        F5[Every 5 min<br/>snapshot, track flights,<br/>predict landings, flag anomalies]
-        FD[Daily<br/>build yesterday's flights,<br/>grade predictions, drift check,<br/>shadow check, retention]
-        FH[Hourly<br/>watchdog]
-    end
-    subgraph lake[Cloudflare R2: Parquet lake]
-        B[bronze<br/>raw]
-        S[silver<br/>validated]
-        G[gold<br/>dbt + DuckDB]
-    end
-    subgraph ml[MLflow on DagsHub]
-        R[registry<br/>champion / challenger]
-    end
-    OS --> F5 --> B
-    WX --> F5
-    BTS --> B
-    B --> S --> G
-    G -->|train| R
-    R -->|champion + challenger| F5
-    F5 --> S
-    S --> FD --> G
-    FH -.->|email on failure| Owner((owner))
-    S --> API[Local FastAPI<br/>lookup, live map,<br/>status, alarm review]
-    G --> API
+flowchart TB
+    src["Free data: OpenSky live positions · BTS monthly flights · airport weather"]
+    five["Every 5 min (GitHub Actions)<br/>snapshot → track flights → predict landings → flag anomalies"]
+    daily["Daily<br/>build yesterday's flights · grade predictions · drift and shadow checks"]
+    lake[("Cloudflare R2 Parquet lake<br/>bronze → silver → gold (dbt + DuckDB)")]
+    reg["MLflow registry on DagsHub<br/>champion / challenger"]
+    train["Training + release gates<br/>weekly in-flight · monthly pre-departure"]
+    app["Local web app (FastAPI)<br/>lookup · live map · alarms · status"]
+    watch["Hourly watchdog<br/>emails the owner if data stops"]
+    src --> five --> lake
+    lake --> daily --> lake
+    lake --> train --> reg
+    reg -->|champion and challenger| five
+    lake --> app
+    lake -.-> watch
 ```
 
 - **Lake:** Parquet in Cloudflare R2, in bronze (raw), silver (typed and validated, bad rows to quarantine) and gold (dbt models on DuckDB) layers. Every dataset keeps a rolling window, so the lake stays a fixed size (about 5 GB, under the 10 GB free tier).
