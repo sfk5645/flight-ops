@@ -14,6 +14,16 @@ from datetime import UTC, datetime
 from flightops.monitoring import freshness
 from flightops.storage import LakeStorage
 
+RUNBOOKS = "https://github.com/sfk5645/flight-ops/blob/main/docs/runbooks/"
+DAILY_CHECKS = {"tracked flights", "graded predictions", "live accuracy scores",
+                "unusual-path flags"}  # fmt: skip
+
+
+def runbook(check: str) -> str:
+    page = ("storage.md" if check == "storage" else "daily-job.md" if check in DAILY_CHECKS
+            else "pipeline-stale.md")  # fmt: skip
+    return f"[{page}]({RUNBOOKS}{page})"
+
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -24,9 +34,12 @@ def main() -> None:
         f"## Watchdog {now:%Y-%m-%d %H:%M} UTC: "
         + (f"{len(failed)} problem(s)" if failed else "all fresh"),
         "",
-        "| check | ok | detail |",
-        "|---|---|---|",
-        *(f"| {c.name} | {'✅' if c.ok else '❌'} | {c.detail} |" for c in checks),
+        "| check | ok | detail | if it fails |",
+        "|---|---|---|---|",
+        *(
+            f"| {c.name} | {'✅' if c.ok else '❌'} | {c.detail} | {runbook(c.name)} |"
+            for c in checks
+        ),  # fmt: skip
     ]
     report = "\n".join(lines)
     print(report)

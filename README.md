@@ -118,7 +118,7 @@ uv run --env-file .env uvicorn flightops.api:app --port 8000
 - `src/flightops/`: ingestion, cleaning, tracking, features, models, live scoring, anomaly rules, monitoring, flows
 - `dbt/`: gold tables and data tests, including the point-in-time tests
 - `tests/`: unit tests
-- `docs/`: setup, model card, validation write-ups
+- `docs/`: setup, model card, validation write-ups, [runbooks](docs/runbooks/README.md) for every alert
 - `.github/workflows/`: CI and the 5-minute, daily, hourly and manual pipelines
 
 ## Data sources
