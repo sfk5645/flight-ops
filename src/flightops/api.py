@@ -19,6 +19,8 @@ Endpoints:
 - /review    a page to judge a batch of events on a map (make the batch first with
              flows/review_sample.py)
 - /health    which model versions are loaded
+- /status    is everything working? data freshness, live accuracy per day, alarms per day,
+             shadow mode (JSON at /status/data; cached 5 minutes)
 
 Runs on the owner's laptop only (no public hosting: $0 budget). Reads R2 like the pipelines.
 """
@@ -43,6 +45,7 @@ from flightops.live import feedback
 from flightops.live.anomalies import NOW_KEY
 from flightops.live.lookup import BadQueryError, FlightQuery, PredepLookup
 from flightops.models.anomaly.rules import ALARM_SEVERITIES
+from flightops.monitoring import health as health_report
 from flightops.storage import LakeStorage
 
 app = FastAPI(title="Flight Ops", description="Delay predictions (runs locally)")
@@ -228,3 +231,22 @@ def review_batch() -> dict[str, Any]:
     for event in batch["events"]:
         event["real"] = bool(done[event["event_id"]]) if event["event_id"] in done else None
     return batch
+
+
+STATUS_CACHE = timedelta(minutes=5)
+_status: dict[str, Any] = {}
+
+
+@app.get("/status/data")
+def status_data() -> dict[str, Any]:
+    """monitoring/health.report, rebuilt at most every STATUS_CACHE (it takes ~15 s)."""
+    now = datetime.now(UTC)
+    if not _status or now - _status["at"] > STATUS_CACHE:
+        _status.update(at=now, report=health_report.report(lake(), now))
+    report: dict[str, Any] = _status["report"]
+    return report
+
+
+@app.get("/status", response_class=HTMLResponse)
+def status_page() -> str:
+    return (Path(__file__).parent / "status.html").read_text()

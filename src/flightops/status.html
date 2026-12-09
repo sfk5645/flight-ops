@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flight Ops Status</title>
+<style>
+  :root { --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #5d6675; --line: #dde1e7;
+          --good: #1f8a4c; --bad: #b3362f; --warn: #a86b00; --good-bg: #e6f4ec; --bad-bg: #fbeaea; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171c; --card: #1d2128; --text: #e6e9ee; --muted: #9aa3b2; --line: #2e343d;
+            --good: #4cc27d; --bad: #e0675f; --warn: #e0a640; --good-bg: #16301f; --bad-bg: #3a1c1b; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.45 system-ui, -apple-system, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 22px; margin: 8px 0 4px; }
+  h2 { font-size: 17px; margin: 26px 0 6px; }
+  .muted { color: var(--muted); }
+  .banner { padding: 12px 14px; border-radius: 8px; font-weight: 600; margin: 10px 0; }
+  .banner.good { background: var(--good-bg); color: var(--good); }
+  .banner.bad { background: var(--bad-bg); color: var(--bad); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+          padding: 10px 12px; overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line);
+           white-space: nowrap; }
+  th { font-weight: 600; color: var(--muted); font-size: 13px; }
+  td.num, th.num { text-align: right; }
+  .good { color: var(--good); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+  .note { font-size: 13px; margin: 6px 0 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Flight Ops status</h1>
+  <div id="made" class="muted">Loading… (first load takes ~15 seconds)</div>
+  <div id="banner"></div>
+
+  <h2>Is data flowing?</h2>
+  <div class="card"><table id="fresh"></table></div>
+  <p class="note muted">Checked hourly by the watchdog too, which emails on any ❌.</p>
+
+  <h2>Model release (shadow mode)</h2>
+  <div class="card" id="shadow"></div>
+
+  <h2>Landing-time model: live accuracy</h2>
+  <div class="card"><table id="accuracy"></table></div>
+  <p class="note muted">Graded each evening against real landings. <b>Error</b>: typical miss of
+  the middle prediction. <b>In range</b>: share of landings inside the P10–P90 range (target
+  80%, gates accept 75–85%). <b>4 h+ in range</b>: the same for planes 4+ hours from landing.
+  <b>Wrong destination</b>: moments where the usual-destination guess was wrong.</p>
+
+  <h2>Unusual-flight alarms per day</h2>
+  <div class="card"><table id="alarms"></table></div>
+  <p class="note muted">Alarms only; routine records (single planes holding, signal gaps with no
+  warning sign, emergency codes) are counted in the last row. Alarm rules changed Dec 4, 7 and 8.</p>
+</main>
+<script>
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const pct = v => v == null ? "–" : (100 * v).toFixed(1) + "%";
+const inRange = v => v == null ? "" : v >= 0.75 && v <= 0.85 ? "good" : v >= 0.70 ? "warn" : "bad";
+const NAMES = { airport_holding: "Planes holding at an airport", airport_slowdown: "Airport slowdown",
+  diversion: "Diversion", return: "Return to origin", emergency: "Emergency squawk",
+  holding: "Holding (single plane)", signal_lost: "Signal lost", unusual_track: "Unusual track (model)",
+  off_prediction: "Landed outside predicted range" };
+
+function render(r) {
+  document.getElementById("made").textContent =
+    "As of " + new Date(r.made_at).toISOString().slice(0, 16).replace("T", " ") + " UTC (refreshes every 5 minutes)";
+  const bad = r.freshness.filter(c => !c.ok);
+  document.getElementById("banner").innerHTML = bad.length
+    ? `<div class="banner bad">${bad.length} problem(s): ${esc(bad.map(c => c.name).join(", "))}</div>`
+    : `<div class="banner good">All good: data is flowing and last night's daily job finished.</div>`;
+
+  document.getElementById("fresh").innerHTML = "<tr><th>Check</th><th></th><th>Detail</th></tr>" +
+    r.freshness.map(c => `<tr><td>${esc(c.name)}</td><td>${c.ok ? "✅" : "❌"}</td><td class="muted">${esc(c.detail)}</td></tr>`).join("");
+
+  const s = r.shadow;
+  document.getElementById("shadow").innerHTML = s.error ? `<span class="warn">${esc(s.error)}</span>`
+    : !s.challenger ? `Champion: <b>v${esc(s.champion)}</b>. No challenger in shadow mode.`
+    : `Champion <b>v${esc(s.champion)}</b> is shown to users. Challenger <b>v${esc(s.challenger)}</b> has been
+       predicting alongside it since ${esc(s.since.slice(0, 10))}. Shadow check:
+       <b class="${s.result === "passed" ? "good" : s.result === "failed" ? "bad" : "muted"}">${esc(s.result)}</b>
+       ${s.detail ? `<div class="note muted">${esc(s.detail)}</div>` : `<div class="note muted">The verdict comes once it has 7 days of graded landings.</div>`}`;
+
+  document.getElementById("accuracy").innerHTML =
+    `<tr><th>Day</th><th>Model</th><th class="num">Moments</th><th class="num">Error (min)</th>
+     <th class="num">Within 5 min</th><th class="num">In range</th><th class="num">4 h+ in range</th>
+     <th class="num">Wrong destination</th></tr>` +
+    r.accuracy.map(a => `<tr><td>${esc(a.date)}</td><td>${esc(a.role)} v${esc(a.version)}</td>
+      <td class="num">${a.moments.toLocaleString()}</td><td class="num">${a.mae.toFixed(2)}</td>
+      <td class="num">${pct(a.within_5)}</td><td class="num ${inRange(a.coverage)}">${pct(a.coverage)}</td>
+      <td class="num ${inRange(a.coverage_240_plus)}">${pct(a.coverage_240_plus)}</td>
+      <td class="num">${pct(a.dest_guess_wrong)}</td></tr>`).join("");
+
+  const al = r.alarms;
+  const total = al.days.map((_, i) => Object.values(al.kinds).reduce((t, v) => t + v[i], 0));
+  document.getElementById("alarms").innerHTML =
+    `<tr><th>Kind</th>${al.days.map(d => `<th class="num">${esc(d.slice(5))}</th>`).join("")}</tr>` +
+    Object.entries(al.kinds).map(([k, v]) => `<tr><td>${esc(NAMES[k] || k)}</td>${v.map(n => `<td class="num">${n || "·"}</td>`).join("")}</tr>`).join("") +
+    `<tr><td><b>All alarms</b></td>${total.map(n => `<td class="num"><b>${n}</b></td>`).join("")}</tr>` +
+    `<tr><td class="muted">Routine records (not alarms)</td>${al.info.map(n => `<td class="num muted">${n}</td>`).join("")}</tr>`;
+}
+
+fetch("/status/data").then(r => r.json()).then(render).catch(e => {
+  document.getElementById("made").textContent = "Could not load the status: " + e;
+});
+</script>
+</body>
+</html>
