@@ -19,6 +19,7 @@ dbt/logs/
 dbt/dbt_packages/
 dbt/.user.yml
 *.duckdb
+*.duckdb.wal
 
 # Local review batches (aircraft identifiers: never commit)
 review/
