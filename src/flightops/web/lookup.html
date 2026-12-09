@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flight Lookup</title>
+<style>
+  :root { --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #5d6675; --line: #dde1e7;
+          --accent: #2d5bd3; --early: #1f8a4c; --late: #b3362f; --warn: #a86b00; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171c; --card: #1d2128; --text: #e6e9ee; --muted: #9aa3b2; --line: #2e343d;
+            --accent: #7d9cf0; --early: #4cc27d; --late: #e0675f; --warn: #e0a640; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.45 system-ui, -apple-system, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 22px; margin: 12px 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 8px; }
+  .muted { color: var(--muted); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+          padding: 14px 16px; margin: 12px 0; }
+  form { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+  input { padding: 8px 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg);
+          color: var(--text); font: inherit; }
+  button { grid-column: 1 / -1; padding: 10px; border: 0; border-radius: 6px; background: var(--accent);
+           color: #fff; font: 600 15px system-ui, sans-serif; cursor: pointer; }
+  button:disabled { opacity: 0.6; cursor: wait; }
+  .big { font-size: 30px; font-weight: 700; margin: 2px 0; }
+  .early { color: var(--early); } .late { color: var(--late); }
+  .bar { position: relative; height: 10px; border-radius: 5px; background: var(--line); margin: 14px 0 4px; }
+  .bar i { position: absolute; top: 0; bottom: 0; border-radius: 5px; background: var(--accent); opacity: 0.35; }
+  .bar b { position: absolute; top: -4px; width: 3px; height: 18px; background: var(--accent); border-radius: 2px; }
+  .scale { display: flex; justify-content: space-between; font-size: 12px; }
+  table { border-collapse: collapse; width: 100%; }
+  td { padding: 5px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  td:first-child { color: var(--muted); width: 45%; padding-right: 10px; }
+  .note { font-size: 13px; color: var(--warn); margin: 8px 0 0; }
+  .error { color: var(--late); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Will my flight be late?</h1>
+  <p class="muted">US domestic flights of the airlines that report to the US Department of
+  Transportation. Enter the flight and its <b>scheduled</b> times from your booking (local times).
+  Most accurate within the hour before departure.</p>
+
+  <div class="card">
+    <form id="form">
+      <label>Airline code <input name="carrier" value="DL" maxlength="2" required placeholder="DL"></label>
+      <label>Flight number <input name="flight_number" value="436" inputmode="numeric" required></label>
+      <label>From <input name="origin" value="ATL" maxlength="3" required placeholder="ATL"></label>
+      <label>To <input name="dest" value="DFW" maxlength="3" required placeholder="DFW"></label>
+      <label>Departs (local) <input name="departure" type="datetime-local" required></label>
+      <label>Arrives (local) <input name="arrival" type="datetime-local" required></label>
+      <button id="go">Predict</button>
+    </form>
+  </div>
+
+  <div id="result"></div>
+  <div id="air"></div>
+</main>
+<script>
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const late = m => Math.abs(m) < 1 ? "on time" : `${Math.round(Math.abs(m))} min ${m < 0 ? "early" : "late"}`;
+const clock = t => t ? t.slice(11, 16) : "";
+const CATEGORY = ["clear", "some low cloud", "low cloud / poor visibility", "very low cloud / fog"];
+const INBOUND = { landed: "has already landed here", airborne: "is in the air on its way",
+                  not_seen: "hasn't been seen yet today" };
+
+// default times: the next whole hour + 2 h, arriving 2 h later
+(() => {
+  const d = new Date(); d.setMinutes(0, 0, 0); d.setHours(d.getHours() + 2);
+  const local = x => new Date(x - x.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  form.departure.value = local(d); form.arrival.value = local(new Date(d.getTime() + 2 * 3600000));
+})();
+
+function why(w) {
+  const rows = [];
+  const ib = w.inbound_plane || {};
+  if (ib.status) rows.push(["The plane for this flight", `probably ${INBOUND[ib.status] || ib.status}` +
+    (ib.turn_buffer_min != null && ib.turn_buffer_min < 600 ? `, about ${Math.round(ib.turn_buffer_min)} min to spare before departure` : "") +
+    (ib.same_inbound_days_of_7 != null ? ` (same pattern ${ib.same_inbound_days_of_7} of the last 7 days)` : "")]);
+  if (w.origin_takeoffs_vs_normal != null) rows.push(["Departure airport right now",
+    `${Math.round(100 * w.origin_takeoffs_vs_normal)}% of its usual takeoffs` +
+    (w.origin_takeoffs_late_min != null ? `, flights leaving ${late(w.origin_takeoffs_late_min)} on average` : "")]);
+  if (w.route_avg_delay_min != null) rows.push(["This route lately", `arrives ${late(w.route_avg_delay_min)} on average`]);
+  for (const end of ["origin", "dest"]) {
+    const name = end === "origin" ? "Weather at departure" : "Weather at arrival";
+    const cat = w[`${end}_flight_category`], storm = w[`${end}_thunderstorm`];
+    if (cat != null || storm != null) rows.push([name, (storm ? "⛈ thunderstorm, " : "") + (CATEGORY[cat] ?? "no recent report")]);
+  }
+  return rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("");
+}
+
+function render(p) {
+  const m = p.minutes_late, lo = Math.min(m.p10, -30), hi = Math.max(m.p90, 60);
+  const at = v => `${(100 * (v - lo) / (hi - lo)).toFixed(1)}%`;
+  result.innerHTML = `<div class="card">
+    <h2>${esc(p.flight)}</h2>
+    <div class="muted">Most likely</div>
+    <div class="big ${m.p50 < 0 ? "early" : m.p50 >= 15 ? "late" : ""}">${late(m.p50)}</div>
+    <div>arriving around <b>${clock(p.arrival_local.p50)}</b> local; 8 in 10 times between
+      <b>${clock(p.arrival_local.p10)}</b> (${late(m.p10)}) and <b>${clock(p.arrival_local.p90)}</b> (${late(m.p90)}).</div>
+    <div class="bar"><i style="left:${at(m.p10)};right:calc(100% - ${at(m.p90)})"></i><b style="left:${at(m.p50)}"></b></div>
+    <div class="scale muted"><span>${late(lo)}</span><span>scheduled</span><span>${late(hi)}</span></div>
+    ${(p.notes || []).map(n => `<p class="note">${esc(n)}</p>`).join("")}
+  </div>
+  <div class="card"><h2>What the model is looking at</h2><table>${why(p.why || {})}</table>
+    <p class="muted" style="font-size:12px;margin:8px 0 0">Model v${esc(p.model_version)}, prediction made ${esc(p.prediction_moment_utc.slice(11, 16))} UTC.</p></div>`;
+}
+
+async function inAir(f) {
+  const q = new URLSearchParams({ carrier: f.carrier, flight_number: f.flight_number, arrival: f.arrival });
+  const r = await fetch("/inflight?" + q);
+  if (!r.ok) { air.innerHTML = ""; return; }
+  const a = await r.json();
+  const lt = a.minutes_late;
+  air.innerHTML = `<div class="card"><h2>✈ In the air now</h2>
+    <div>Landing in about <b>${Math.round(a.minutes_to_landing.p50)} min</b>
+      (${Math.round(a.minutes_to_landing.p10)}–${Math.round(a.minutes_to_landing.p90)} min)${lt ? `, so at the gate <b>${late(lt.p50)}</b>` : ""}.</div>
+    <p class="muted" style="font-size:12px;margin:8px 0 0">From its live position at ${esc(a.position_time_utc.slice(11, 16))} UTC; landing model v${esc(a.model_version)}.</p></div>`;
+}
+
+form.onsubmit = async e => {
+  e.preventDefault();
+  const f = Object.fromEntries(new FormData(form));
+  go.disabled = true; go.textContent = "Predicting… (the first one takes ~30 s)";
+  result.innerHTML = ""; air.innerHTML = "";
+  try {
+    const r = await fetch("/predep?" + new URLSearchParams(f));
+    const body = await r.json();
+    if (!r.ok) {
+      const msg = typeof body.detail === "string" ? body.detail : "check the fields (airline: 2 letters, airports: 3 letters)";
+      result.innerHTML = `<div class="card error">${esc(msg)}</div>`;
+    } else {
+      render(body);
+    }
+    await inAir(f);
+  } catch (err) {
+    result.innerHTML = `<div class="card error">Could not reach the local server: ${esc(err)}</div>`;
+  } finally {
+    go.disabled = false; go.textContent = "Predict";
+  }
+};
+</script>
+<script src="/web/nav.js"></script>
+</body>
+</html>

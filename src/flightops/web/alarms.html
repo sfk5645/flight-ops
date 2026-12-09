@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recent Alarms</title>
+<style>
+  :root { --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #5d6675; --line: #dde1e7;
+          --real: #1f8a4c; --false: #b3362f; --high: #d12f2f; --medium: #e07b00; --low: #8a93a3; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171c; --card: #1d2128; --text: #e6e9ee; --muted: #9aa3b2; --line: #2e343d; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.45 system-ui, -apple-system, sans-serif; }
+  main { max-width: 900px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 22px; margin: 12px 0 4px; }
+  h2 { font-size: 15px; margin: 20px 0 6px; color: var(--muted); }
+  .muted { color: var(--muted); }
+  .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 10px 0; }
+  select, input[type=text] { padding: 7px 9px; border-radius: 6px; border: 1px solid var(--line);
+                             background: var(--card); color: var(--text); font: inherit; }
+  .card { background: var(--card); border: 1px solid var(--line); border-left: 5px solid var(--line);
+          border-radius: 8px; padding: 10px 12px; margin: 8px 0; }
+  .card.high { border-left-color: var(--high); } .card.medium { border-left-color: var(--medium); }
+  .card.low { border-left-color: var(--low); }
+  .head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+  .row input { flex: 1; min-width: 140px; }
+  button { padding: 6px 14px; border: 0; border-radius: 6px; color: #fff; font-weight: 600; cursor: pointer; }
+  button.real { background: var(--real); } button.false { background: var(--false); }
+  .verdict-real { color: var(--real); font-weight: 600; } .verdict-false { color: var(--false); font-weight: 600; }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Recent alarms</h1>
+  <p class="muted">Alarms from the last 2 days (routine records are left out). Mark one
+  <b>Real</b> or <b>False</b> if you know; your verdicts measure how often alarms are right.
+  For a guided review with each plane's path on a map, see <a href="/review">the review batch</a>.</p>
+  <div class="bar">
+    <label>Kind <select id="kind"><option value="">all</option></select></label>
+    <span id="count" class="muted">Loading…</span>
+  </div>
+  <div id="list"></div>
+</main>
+<script>
+const NAMES = { airport_holding: "Planes holding at an airport", airport_slowdown: "Airport slowdown",
+  diversion: "Diversion", return: "Return to origin", emergency: "Emergency squawk",
+  holding: "Holding", signal_lost: "Signal lost", unusual_track: "Unusual track (model)",
+  off_prediction: "Landed outside predicted range" };
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const kindSel = document.getElementById("kind");
+let events = [];
+
+function verdictText(e) {
+  return e.real === true ? '<span class="verdict-real">marked real</span>'
+       : e.real === false ? '<span class="verdict-false">marked false</span>' : "";
+}
+
+async function save(e, real, card) {
+  const note = card.querySelector("input").value || null;
+  const status = card.querySelector(".status");
+  status.textContent = "saving…";
+  const r = await fetch(`/anomalies/${encodeURIComponent(e.event_id)}/feedback`, { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ real, note }) });
+  if (!r.ok) { status.textContent = "save failed: " + r.status; return; }
+  e.real = real; e.note = note;
+  status.innerHTML = verdictText(e);
+}
+
+function draw() {
+  const shown = events.filter(e => !kindSel.value || e.kind === kindSel.value);
+  document.getElementById("count").textContent = `${shown.length} alarm(s)`;
+  const list = document.getElementById("list");
+  list.innerHTML = "";
+  let day = "";
+  for (const e of shown) {
+    const d = e.first_seen.slice(0, 10);
+    if (d !== day) { day = d; const h = document.createElement("h2"); h.textContent = d; list.append(h); }
+    const card = document.createElement("div");
+    card.className = "card " + e.severity;
+    card.innerHTML = `<div class="head"><b>${esc(NAMES[e.kind] || e.kind)}</b>
+        <span>${esc(e.callsign || e.airport || "")}</span>
+        <span class="muted">${esc(e.first_seen.slice(11, 16))} UTC · ${esc(e.severity)}</span></div>
+      <div>${esc(e.detail)}</div>
+      <div class="row"><input type="text" placeholder="note (optional)" value="${esc(e.note)}">
+        <button class="real">Real</button><button class="false">False</button>
+        <span class="status">${verdictText(e)}</span></div>`;
+    card.querySelector("button.real").onclick = () => save(e, true, card);
+    card.querySelector("button.false").onclick = () => save(e, false, card);
+    list.append(card);
+  }
+}
+
+fetch("/anomalies/events?days=2").then(r => r.json()).then(data => {
+  events = data;
+  for (const k of [...new Set(events.map(e => e.kind))].sort()) {
+    const o = document.createElement("option"); o.value = k; o.textContent = NAMES[k] || k; kindSel.append(o);
+  }
+  kindSel.onchange = draw;
+  draw();
+}).catch(err => { document.getElementById("count").textContent = "Could not load: " + err; });
+</script>
+<script src="/web/nav.js"></script>
+</body>
+</html>

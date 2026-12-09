@@ -87,7 +87,15 @@ flowchart LR
 - **Watchdog (hourly):** checks that every pipeline step is still writing fresh data and that storage is under 8 GB. If not, the run fails and GitHub emails the owner.
 - **Live accuracy (daily):** yesterday's predictions graded against observed landings, by minutes to landing and by whether the destination guess was right.
 - **Drift (daily):** PSI of live inputs against the training data, so a shifted world shows up before accuracy drops.
-- **Status page and live map:** local pages over the same data.
+- **Status page and live map:** pages of the local web app over the same data.
+
+### The local web app
+
+One FastAPI server on the laptop (no hosting, to stay at $0) with four pages behind a menu:
+**flight lookup** (enter a flight and its scheduled times; get minutes late as a range with the
+reasons, and the landing time if it's already in the air), **live map** (every tracked plane and
+current alarms, refreshing every 5 minutes), **alarms** (recent alarms with Real/False buttons
+that feed the precision numbers) and **status** (the monitoring above).
 
 ## Running it
 
@@ -101,7 +109,7 @@ uv run pytest
 uv run --env-file .env python -m flightops.flows.bts_history --start 2024-09 --end 2026-08
 uv run --env-file .env dbt build --project-dir dbt --profiles-dir dbt
 
-# the local API: flight lookup, /map, /status (http://localhost:8000)
+# the local web app at http://localhost:8000: flight lookup, live map, alarms, status
 uv run --env-file .env uvicorn flightops.api:app --port 8000
 ```
 

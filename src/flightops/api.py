@@ -2,7 +2,8 @@
 
     uv run --env-file .env uvicorn flightops.api:app --port 8000
 
-Then open http://localhost:8000/docs to try it, or:
+Then open http://localhost:8000 for the web app (flight lookup, live map, alarms, status, all
+with a menu at the top), http://localhost:8000/docs for the raw API, or:
 
     curl "localhost:8000/predep?carrier=DL&flight_number=1184&origin=ATL&dest=LGA\
 &departure=2026-11-30T15:00&arrival=2026-11-30T17:10"
@@ -10,8 +11,10 @@ Then open http://localhost:8000/docs to try it, or:
 Endpoints:
 - /predep    before departure: minutes late at arrival (P10 / P50 / P90) for a flight and its
              scheduled times (local, from the booking), with the main reasons
-- /inflight  in the air: the newest landing-time prediction for a callsign (predict_live runs
-             every 5 minutes), and with the scheduled arrival, minutes late
+- /          the web app's pages (/, /map, /alarms, /status, /review), files in web/
+- /inflight  in the air: the newest landing-time prediction for a callsign, or carrier and
+             flight number (predict_live runs every 5 minutes), and with the scheduled
+             arrival, minutes late
 - /anomalies/now        unusual flights flagged in the latest 5-minute run
 - /anomalies/events     flag events of the last days, with your verdicts so far
 - /anomalies/{event_id}/feedback   mark an event real (true) or not (false), with a note
@@ -37,6 +40,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from flightops.duck import connect
@@ -61,6 +65,26 @@ def lake() -> LakeStorage:
 @cache
 def predep() -> PredepLookup:
     return PredepLookup(lake())
+
+
+WEB = Path(__file__).parent / "web"
+app.mount("/web", StaticFiles(directory=WEB), name="web")
+
+
+def _page(name: str) -> str:
+    return (WEB / name).read_text()
+
+
+@app.get("/", response_class=HTMLResponse)
+def lookup_page() -> str:
+    """The web app's home: look up a flight (before departure, and in the air)."""
+    return _page("lookup.html")
+
+
+@app.get("/alarms", response_class=HTMLResponse)
+def alarms_page() -> str:
+    """Recent alarms with Real/False buttons."""
+    return _page("alarms.html")
 
 
 @app.get("/health")
@@ -122,13 +146,24 @@ def _newest_predictions() -> pd.DataFrame:
 
 @app.get("/inflight")
 def predict_inflight(
-    callsign: Annotated[str, Query(examples=["DAL1184"])],
+    callsign: Annotated[str | None, Query(examples=["DAL1184"])] = None,
+    carrier: Annotated[str | None, Query(description="or the airline's 2-letter code")] = None,
+    flight_number: Annotated[int | None, Query(description="with carrier")] = None,
     arrival: Annotated[
         datetime | None, Query(description="scheduled arrival, local time (optional)")
     ] = None,
 ) -> dict[str, Any]:
+    if not callsign and not (carrier and flight_number):
+        raise HTTPException(status_code=422, detail="give a callsign, or carrier and flight_number")
     table = _newest_predictions()
-    match = table[table["callsign"].str.strip().str.upper() == callsign.strip().upper()]
+    if callsign:
+        match = table[table["callsign"].str.strip().str.upper() == callsign.strip().upper()]
+    else:
+        # what's on the booking (DL 1184); the plane broadcasts its ICAO callsign (DAL1184)
+        match = table[
+            (table["carrier"] == (carrier or "").strip().upper())
+            & (pd.to_numeric(table["flight_number"], errors="coerce") == flight_number)
+        ]
     if match.empty:
         raise HTTPException(
             status_code=404,
@@ -136,7 +171,7 @@ def predict_inflight(
         )
     row = match.iloc[0]
     result: dict[str, Any] = {
-        "callsign": callsign.upper(),
+        "callsign": str(row["callsign"]).strip(),
         "route": f"{row['origin']}-{row['dest']} (destination = its usual one)",
         "predicted_at_utc": row["predicted_at"].isoformat(),
         "position_time_utc": row["position_time"].isoformat(),
@@ -226,7 +261,7 @@ def anomaly_precision() -> list[dict[str, Any]]:
 
 @app.get("/review", response_class=HTMLResponse)
 def review_page() -> str:
-    return (Path(__file__).parent / "review.html").read_text()
+    return _page("review.html")
 
 
 @app.get("/review/batch")
@@ -257,7 +292,7 @@ def status_data() -> dict[str, Any]:
 
 @app.get("/status", response_class=HTMLResponse)
 def status_page() -> str:
-    return (Path(__file__).parent / "status.html").read_text()
+    return _page("status.html")
 
 
 RECENT_ALARMS = timedelta(hours=3)
@@ -312,4 +347,4 @@ def _plane_rows(planes: pd.DataFrame) -> list[list[Any]]:
 
 @app.get("/map", response_class=HTMLResponse)
 def map_page() -> str:
-    return (Path(__file__).parent / "map.html").read_text()
+    return _page("map.html")

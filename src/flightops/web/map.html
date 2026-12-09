@@ -15,7 +15,7 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
                font: 14px/1.4 system-ui, -apple-system, sans-serif; }
-  .wrap { display: flex; height: 100%; }
+  .wrap { display: flex; height: calc(100% - 44px); }
   #map { flex: 1; min-width: 0; }
   aside { width: 340px; overflow-y: auto; border-left: 1px solid var(--line); padding: 12px;
           background: var(--card); }
@@ -120,5 +120,6 @@ async function load() {
 load();
 setInterval(load, 5 * 60 * 1000);
 </script>
+<script src="/web/nav.js"></script>
 </body>
 </html>
