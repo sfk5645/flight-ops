@@ -28,7 +28,7 @@ FLIGHT_FIELDS = {
     "landing_time": pa.timestamp("us", tz="UTC"), "last_air_time": pa.timestamp("us", tz="UTC"),
     "max_altitude_m": pa.float64(), "last_latitude": pa.float64(),
     "last_longitude": pa.float64(), "last_altitude_m": pa.float64(),
-    "last_vertical_rate_ms": pa.float64(), "positions": pa.int64(),
+    "last_vertical_rate_ms": pa.float64(), "last_speed_ms": pa.float64(), "positions": pa.int64(),
     "first_ground_time": pa.timestamp("us", tz="UTC"),
 }  # fmt: skip
 HISTORY = pa.schema(
@@ -45,7 +45,8 @@ def flight(**change: Any) -> dict[str, Any]:
            "takeoff_time": NOW - timedelta(hours=3), "landing_time": NOW - timedelta(hours=1),
            "last_air_time": NOW - timedelta(hours=1), "max_altitude_m": 11000.0,
            "last_latitude": 42.3, "last_longitude": -71.0, "last_altitude_m": 300.0,
-           "positions": 30, "first_ground_time": NOW - timedelta(minutes=58)}  # fmt: skip
+           "positions": 30, "first_ground_time": NOW - timedelta(minutes=58),
+           "last_speed_ms": 70.0}  # fmt: skip
     return row | change
 
 
@@ -71,14 +72,17 @@ def run(
     normal_deps: dict[str, float] | None = None,
     positions: list[dict[str, Any]] = (),  # type: ignore[assignment]
     covered: tuple[int, int] = (0, 0),
+    normal_arrs: dict[str, float] | None = None,
+    routine_holding: list[str] | None = None,
 ) -> pd.DataFrame:
     squawk_schema = pa.schema([f for f in SCHEMA if f.name in (
         "snapshot_time", "icao24", "callsign", "squawk", "on_ground", "latitude", "longitude",
         "baro_altitude", "geo_altitude")])  # fmt: skip
     deps = normal_deps or {"ATL": 0.0}
+    arrs = [(normal_arrs or {}).get(a, 0.0) for a in deps]
     normal = pa.table({"airport": list(deps), "weekday_local": [7] * len(deps),
                        "hour_local": [13] * len(deps), "deps_3h_normal": list(deps.values()),
-                       "arrs_3h_normal": [0.0] * len(deps)})  # fmt: skip
+                       "arrs_3h_normal": arrs})  # fmt: skip
     return detect(
         now=NOW,
         positions=pa.Table.from_pylist(list(positions), schema=SCHEMA),
@@ -96,6 +100,7 @@ def run(
         ),  # fmt: skip
         airports=AIRPORTS,
         bts_carriers=["DL"],
+        routine_holding=routine_holding,
     ).to_pandas()
 
 
@@ -142,7 +147,9 @@ def test_glitched_landings_are_not_diversions() -> None:
                      first_ground_time=NOW - timedelta(minutes=56))  # fmt: skip
     # a small field 7 km from the usual airport: the same landing under the wrong name
     renamed = flight(icao24="a3", dest="XLG")
-    assert run([ghost, dropped, renamed], history).empty
+    # parked at the gate: three garbled reports at cruise height, all at 0 m/s (Dec 10)
+    parked = flight(icao24="a4", dest="ATL", last_altitude_m=0.0, last_speed_ms=0.0)
+    assert run([ghost, dropped, renamed, parked], history).empty
 
 
 def test_a_diversion_says_when_the_plane_squawked_first() -> None:
@@ -223,6 +230,8 @@ def test_airport_slowdown_needs_a_working_network() -> None:
     assert flags["detail"].iloc[0] == "2 takeoffs in the last 3 hours, normally 20"
     # everything quiet at once means our data stopped, not the airports
     assert run(takeoffs("ATL", 2), normal_deps=normal).empty
+    # no landings seen either (normally 20): we can't see the airport, a coverage gap
+    assert run([*takeoffs("ATL", 2), *busy], normal_deps=normal, normal_arrs={"ATL": 20.0}).empty
 
 
 def test_events_continue_while_flagged_and_restart_after_a_gap() -> None:
@@ -250,6 +259,9 @@ def test_three_airline_planes_holding_at_one_airport_is_an_alarm() -> None:
     assert (flags[flags["kind"] == "holding"]["severity"] == "info").all()
     # two planes: routine, no airport alarm
     assert "airport_holding" not in run(flights[:2], positions=positions[:16])["kind"].tolist()
+    # an airport where this happens most days (Busan's circling approach): recorded only
+    routine = run(flights, positions=positions, routine_holding=["LGA"])
+    assert routine.loc[routine["kind"] == "airport_holding", "severity"].tolist() == ["info"]
 
 
 def test_holding_groups_at_nearby_airports_are_one_alarm() -> None:

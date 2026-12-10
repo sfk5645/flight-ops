@@ -12,7 +12,12 @@ Runs in the daily workflow after that day's tracked flights are built and graded
    OFF_MARGIN_MIN before P10 or after P90. Something happened that the model couldn't see
    (holding, a go-around). Only flights that landed where the model expected: when the
    destination guess was wrong the model timed a landing somewhere else, which says nothing
-   about the flight (Dec 3-5: 185 of 254 such flags).
+   about the flight (Dec 3-5: 185 of 254 such flags). Dec 10 review, 4 of 5 false: three
+   were local flights (landing where they took off: training and sightseeing, any landing
+   time is normal for them) and one prediction came from two garbled reports in a row in the
+   South Atlantic. So: no local flights, and the position predicted from must be roughly on
+   the way (origin -> position -> destination at most OFF_MAX_DETOUR times the direct route
+   plus OFF_DETOUR_SLACK_KM).
 
 Writes silver/track_anomalies/date=D/data.parquet (kept 90 days) in the same shape as the
 5-minute events (live/anomalies.py), so feedback and the precision report treat them alike.
@@ -24,6 +29,7 @@ import hashlib
 import logging
 from datetime import UTC, date, datetime, timedelta
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 
@@ -38,6 +44,8 @@ log = logging.getLogger(__name__)
 
 OFF_MARGIN_MIN = 30
 OFF_WINDOW = (45, 75)  # minutes before landing
+OFF_MAX_DETOUR = 2.0
+OFF_DETOUR_SLACK_KM = 300
 
 
 def output_key(day: date) -> str:
@@ -94,7 +102,29 @@ def unusual_tracks(
     ]  # fmt: skip
 
 
-def off_prediction(lake: LakeStorage, day: date) -> list[dict[str, object]]:
+def _km(lat1: pd.Series, lon1: pd.Series, lat2: pd.Series, lon2: pd.Series) -> pd.Series:
+    a = (np.sin(np.radians(lat2 - lat1) / 2) ** 2 + np.cos(np.radians(lat1))
+         * np.cos(np.radians(lat2)) * np.sin(np.radians(lon2 - lon1) / 2) ** 2)  # fmt: skip
+    return pd.Series(6371 * 2 * np.arcsin(np.sqrt(a)), index=lat1.index)
+
+
+def on_the_way(graded: pd.DataFrame, airports: pd.DataFrame) -> pd.Series:
+    """True where origin -> position -> destination is plausible for this route (a garbled
+    position is far off it). Rows without a stored position (files before Dec 10 2026) pass."""
+    if "latitude" not in graded:
+        return pd.Series(True, index=graded.index)
+    where = (airports.dropna(subset=["iata"]).drop_duplicates("iata")
+             .set_index("iata")[["latitude", "longitude"]])  # fmt: skip
+    o = where.reindex(graded["origin"]).set_axis(graded.index)
+    d = where.reindex(graded["actual_dest"]).set_axis(graded.index)
+    lat, lon = graded["latitude"], graded["longitude"]
+    route = _km(o.latitude, o.longitude, d.latitude, d.longitude)
+    via = _km(o.latitude, o.longitude, lat, lon) + _km(lat, lon, d.latitude, d.longitude)
+    ok = via <= OFF_MAX_DETOUR * route + OFF_DETOUR_SLACK_KM
+    return ok | via.isna()
+
+
+def off_prediction(lake: LakeStorage, day: date, airports: pd.DataFrame) -> list[dict[str, object]]:
     if not lake.exists(graded_key(day)):
         return []
     graded = lake.read_parquet(graded_key(day)).to_pandas()
@@ -102,7 +132,11 @@ def off_prediction(lake: LakeStorage, day: date) -> list[dict[str, object]]:
         (graded["outcome"] == "graded")
         & graded["minutes_to_landing"].between(*OFF_WINDOW)
         & (graded["dest"] == graded["actual_dest"])
+        & (graded["origin"] != graded["actual_dest"])  # local flights
     ]  # fmt: skip
+    if graded.empty:
+        return []
+    graded = graded[on_the_way(graded, airports)]
     if graded.empty:
         return []
     graded["from_hour"] = (graded["minutes_to_landing"] - 60).abs()
@@ -141,7 +175,7 @@ def main() -> None:
     events = []
     if rows is not None:
         events += unusual_tracks(model_for(lake, day, airports), rows, day)
-    events += off_prediction(lake, day)
+    events += off_prediction(lake, day, airports.to_pandas())
     frame = pd.DataFrame(events, columns=EVENT_SCHEMA.names)
     table = pa.Table.from_pandas(frame, schema=EVENT_SCHEMA, preserve_index=False)
     lake.write_parquet(output_key(day), table, overwrite=True)

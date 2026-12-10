@@ -28,6 +28,7 @@ from flightops.live.window import raw_snapshots
 from flightops.models.anomaly.rules import (
     FLAG_COLUMNS,
     HIJACK,
+    HOLD_ROUTINE_DAYS,
     SQUAWK_LOOKBACK,
     coverage_cells,
     detect,
@@ -123,6 +124,20 @@ def update_events(
     return events, pd.DataFrame(current, columns=[*FLAG_COLUMNS, "event_id", "first_seen"])
 
 
+def routine_holding(lake: LakeStorage, today: date) -> list[str]:
+    """Airports with an airport_holding event (any severity) on HOLD_ROUTINE_DAYS or more of
+    the 7 days before `today` (rules.py: normal there, e.g. Busan's circling approach)."""
+    days: dict[str, set[date]] = {}
+    for n in range(1, 8):
+        key = events_key(today - timedelta(days=n))
+        if not lake.exists(key):
+            continue
+        events = lake.read_parquet(key, columns=["kind", "airport"]).to_pandas()
+        for airport in events.loc[events["kind"] == "airport_holding", "airport"].dropna():
+            days.setdefault(airport, set()).add(today - timedelta(days=n))
+    return sorted(a for a, seen in days.items() if len(seen) >= HOLD_ROUTINE_DAYS)
+
+
 def run(
     lake: LakeStorage, now: datetime, positions: pa.Table, flights: pa.Table, airports: pa.Table
 ) -> pd.DataFrame:
@@ -142,6 +157,7 @@ def run(
         coverage=cached_coverage(lake, latest),
         airports=airports,
         bts_carriers=carriers,
+        routine_holding=routine_holding(lake, now.date()),
     ).to_pandas()
     hijack = squawks.filter(pa.compute.equal(squawks.column("squawk"), HIJACK))
     if hijack.num_rows:

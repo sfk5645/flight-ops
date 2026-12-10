@@ -37,7 +37,10 @@ Rules (thresholds measured on real OpenSky data, Nov 2026):
                  (~140 a day); 3+ at one airport happened ~7 times a day Nov 30-Dec 7.
                  Airports within AIRPORT_HOLD_MERGE_M of each other count as one alarm, named
                  after the one with most planes (Dec 8: one storm at Kuala Lumpur made three
-                 alarms, at KUL, Subang and Malacca).
+                 alarms, at KUL, Subang and Malacca). Recorded as info at airports where it
+                 happens most days (on HOLD_ROUTINE_DAYS or more of the previous 7, any
+                 severity): Dec 10 review, Busan's evening arrivals turn 400-600 degrees every
+                 day (circling approach), so 3 planes "holding" there is normal.
 - diversion      an airline flight that landed in the last DIVERSION_WINDOW somewhere other
                  than where the same callsign from the same origin usually goes (>= 3 times in
                  7 days, the in-flight model's expected destination); landing back at its own
@@ -53,7 +56,10 @@ Rules (thresholds measured on real OpenSky data, Nov 2026):
                  height, one was San Diego named as a small field 13 km away. So: at least
                  DIVERSION_MIN_POSITIONS airborne reports, a possible final descent (at most
                  LANDING_MAX_DESCENT_MS from the last airborne report) and more than
-                 DIVERSION_SAME_AIRPORT_M from the usual destination.
+                 DIVERSION_SAME_AIRPORT_M from the usual destination. Dec 10 review: one more
+                 gate-parked plane got through (three reports at 7,600-12,800 m, all at 0
+                 m/s), so the last airborne report must also be moving at LANDING_MIN_SPEED_MS
+                 or more (a real final approach is ~70 m/s).
 - signal_lost    a plane last seen at cruise height (>= CRUISE_M), not near an airport, 60-90
                  minutes ago, in a 1-degree square where cruising planes pass often and
                  rarely vanish (coverage_cells, previous days). OpenSky's receivers lose planes
@@ -67,7 +73,13 @@ Rules (thresholds measured on real OpenSky data, Nov 2026):
 - airport_slowdown  takeoffs at a BTS airport in the 3 whole hours before now under
                  SLOWDOWN_RATIO of normal (same local weekday and hour, tracked days), when
                  normal is at least SLOWDOWN_MIN_NORMAL. Skipped when the whole network is
-                 down too (that means our data stopped, not the airports).
+                 down too (that means our data stopped, not the airports). Dec 10 review, 0 of
+                 10 real: late evenings (small counts that swing with the weekday schedule,
+                 and a "normal" from Thanksgiving-season weeks) and a 3-day OpenSky coverage
+                 gap at Honolulu (0 takeoffs, and 0 landings too). So only windows ending
+                 SLOWDOWN_FIRST_HOUR-SLOWDOWN_LAST_HOUR local, and only while landings are still
+                 seen (at least SLOWDOWN_MIN_LANDINGS_RATIO of their normal): an airport we
+                 can't see at all is a coverage gap.
 """
 
 from datetime import datetime, timedelta
@@ -92,6 +104,7 @@ HOLD_LOOP_SHARE = 0.5  # skip callsigns whose landed flights mostly ended where 
 AIRPORT_HOLD_MIN = 3
 AIRPORT_HOLD_HIGH = 6
 AIRPORT_HOLD_MERGE_M = 100_000  # holding groups this close are one event (one storm, one queue)
+HOLD_ROUTINE_DAYS = 3  # of the previous 7 with an airport_holding event: normal there
 NEAR_AIRPORT_M = 80_000
 
 DIVERSION_WINDOW = timedelta(hours=3)
@@ -106,6 +119,7 @@ DIVERSION_NEAR_M = 500_000
 DIVERSION_SAME_AIRPORT_M = 15_000
 DIVERSION_MIN_POSITIONS = 3  # airborne reports; ghost flights have one garbled one
 LANDING_MAX_DESCENT_MS = 25  # faster from the last airborne report to the ground is a glitch
+LANDING_MIN_SPEED_MS = 30  # slower last airborne report: a parked plane's garbled report
 
 CRUISE_M = 6000
 # a leg ends after a 20-minute gap (segments.GAP_S), but most planes come back within 45 minutes
@@ -123,6 +137,9 @@ COVERED_MAX_VANISHED = 0.5
 SLOWDOWN_RATIO = 0.4
 SLOWDOWN_MIN_NORMAL = 15
 NETWORK_MIN_RATIO = 0.7
+SLOWDOWN_FIRST_HOUR = 8  # local hour the 3-hour window ends (05:00-08:00 is the first one)
+SLOWDOWN_LAST_HOUR = 21  # (18:00-21:00 the last)
+SLOWDOWN_MIN_LANDINGS_RATIO = 0.4
 
 ALARM_SEVERITIES = ("high", "medium", "low")
 
@@ -258,8 +275,14 @@ select
         || coalesce(' (and nearby ' || string_agg(p.airport, ', ' order by p.airport)
             filter (where p.airport <> l.lead) || ')', '')
         || ' (' || array_to_string(list_sort(flatten(list(p.callsigns))), ', ') || ')'
+        || case when l.lead in (select airport from routine_holding)
+            then ', as most days here' else '' end
         as detail,
-    case when sum(p.n) >= {AIRPORT_HOLD_HIGH} then 'high' else 'medium' end as severity
+    case
+        when l.lead in (select airport from routine_holding) then 'info'
+        when sum(p.n) >= {AIRPORT_HOLD_HIGH} then 'high'
+        else 'medium'
+    end as severity
 from per_airport as p
 join lead2 as l using (airport)
 join per_airport as c on c.airport = l.lead
@@ -277,6 +300,7 @@ with landed_now as (
         and landing_time - takeoff_time >= interval {DIVERSION_MIN_FLIGHT_MIN} minute
         and max_altitude_m >= {DIVERSION_MIN_ALTITUDE_M}
         and positions >= {DIVERSION_MIN_POSITIONS}
+        and coalesce(last_speed_ms, 0) >= {LANDING_MIN_SPEED_MS}
 ),
 squawked as (
     select icao24, min(squawk) as squawk
@@ -393,12 +417,23 @@ with moves as (
         and coalesce(takeoff_time, first_air_time) < $window_end
     group by origin
 ),
+landings as (
+    select dest as airport, count(*) as arrs
+    from flights
+    where carrier in (select carrier from bts_carriers) and dest is not null
+        and dest_how in ('seen', 'inferred')
+        and landing_time >= $window_start and landing_time < $window_end
+    group by dest
+),
 now_vs_normal as (
     select a.iata as airport, a.latitude, a.longitude,
-        coalesce(m.deps, 0) as deps, n.deps_3h_normal as normal
+        coalesce(m.deps, 0) as deps, n.deps_3h_normal as normal,
+        coalesce(l.arrs, 0) as arrs, n.arrs_3h_normal as arrs_normal,
+        n.hour_local
     from normal as n
     join airports as a on a.iata = n.airport
     left join moves as m on m.airport = n.airport
+    left join landings as l on l.airport = n.airport
     where n.weekday_local = isodow(timezone(a.tz, $window_end))
         and n.hour_local = hour(timezone(a.tz, $window_end))
 ),
@@ -413,6 +448,9 @@ select
 from now_vs_normal
 where normal >= {SLOWDOWN_MIN_NORMAL} and deps < normal * {SLOWDOWN_RATIO}
     and (select ratio from network) >= {NETWORK_MIN_RATIO}
+    and hour_local between {SLOWDOWN_FIRST_HOUR} and {SLOWDOWN_LAST_HOUR}
+    -- landings still seen: otherwise we can't see the airport (a coverage gap)
+    and arrs >= arrs_normal * {SLOWDOWN_MIN_LANDINGS_RATIO}
 """
 
 
@@ -427,6 +465,7 @@ def detect(
     coverage: pa.Table,
     airports: pa.Table,
     bts_carriers: list[str],
+    routine_holding: list[str] | None = None,
 ) -> pa.Table:
     """Every rule's flags at `now` (the newest snapshot time), as one table (FLAG_COLUMNS).
 
@@ -434,7 +473,8 @@ def detect(
     SQUAWK_LOOKBACK of raw snapshots before now (snapshot_time, icao24, callsign, squawk, on_ground,
     latitude, longitude, baro_altitude, geo_altitude); history: landed flights of the previous
     days (features.inflight.cached_history); normal: features.predep traffic normal; coverage:
-    coverage_cells(); airports: silver/airports."""
+    coverage_cells(); airports: silver/airports; routine_holding: airports with an
+    airport_holding event on HOLD_ROUTINE_DAYS or more of the previous 7 days."""
     con = connect()
     recent = positions.filter(
         pa.compute.greater_equal(
@@ -449,6 +489,8 @@ def detect(
     con.register("coverage", coverage)
     con.register("airports", airports)
     con.register("bts_carriers", pa.table({"carrier": bts_carriers}))
+    routine = pa.array(routine_holding or [], pa.string())
+    con.register("routine_holding", pa.table({"airport": routine}))
     end = now.replace(minute=0, second=0, microsecond=0)
     holds = con.sql(_HOLDING, params={"since": now - HOLD_WINDOW}).to_arrow_table()
     con.register("holds", holds)

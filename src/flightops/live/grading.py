@@ -40,9 +40,11 @@ ROLES = {
     "challenger": ("inflight_shadow", "inflight_shadow_daily"),
 }
 
-# What the daily file keeps (position details and landing times can be rebuilt from these).
+# What the daily file keeps (other position details and landing times can be rebuilt from
+# these). latitude/longitude since Dec 10 2026: off_prediction checks the position is plausible.
 KEPT = ["predicted_at", "icao24", "first_air_time", "position_time", "carrier", "origin", "dest",
-        "minutes_p10", "minutes_p50", "minutes_p90", "model_version"]  # fmt: skip
+        "latitude", "longitude", "minutes_p10", "minutes_p50", "minutes_p90",
+        "model_version"]  # fmt: skip
 
 
 def daily_key(day: date, role: str = "champion") -> str:

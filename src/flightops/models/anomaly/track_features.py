@@ -21,8 +21,10 @@ its airports. Each feature is something a normal airline flight keeps within a t
                         changed (sd / mean)
 
 Only airline flights (an airline-style callsign: training, survey and military flights fly odd
-shapes on purpose), of 30+ minutes, with both airports known and at least 3 points; positions
-every 15 minutes miss short manoeuvres, so these describe the whole flight's shape. Flights
+shapes on purpose) that climbed above MIN_CRUISE_M (Dec 10 review: all 4 false flags were
+flight-school and small planes with airline-style callsigns, none above 3,100 m), of 30+
+minutes, with both airports known and at least 3 points; positions every 15 minutes miss
+short manoeuvres, so these describe the whole flight's shape. Flights
 with impossible values (above 15.5 km, or faster than 320 m/s on average) are position
 glitches, not unusual flights, and are left out.
 """
@@ -35,6 +37,7 @@ from flightops.tracking.geo import distance_m
 MIN_DURATION_MIN = 30
 MAX_ALTITUDE_M = 15_500  # business jets' ceiling
 MAX_SPEED_MS = 320
+MIN_CRUISE_M = 3500  # lower all flight: training and small planes, not airliners
 MIN_POINTS = 3
 LOW_M = 3000
 CYCLE_M = 1000
@@ -136,6 +139,7 @@ left join cycles as c using (icao24, first_air_time)
 where q.points >= {MIN_POINTS} and f.origin <> f.dest
     -- impossible for an airliner: a position glitch, not an unusual flight
     and q.max_altitude_m <= {MAX_ALTITUDE_M} and q.mean_speed_ms <= {MAX_SPEED_MS}
+    and q.max_altitude_m >= {MIN_CRUISE_M}
 order by f.first_air_time, f.icao24
 """
 
