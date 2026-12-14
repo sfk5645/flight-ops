@@ -31,7 +31,10 @@ Rules (thresholds measured on real OpenSky data, Nov 2026):
                  airlines (the callsign prefix maps to an IATA carrier): 37% of holds were
                  military, school and survey callsigns. Named after the nearest large airport
                  within NEAR_AIRPORT_M, else the nearest medium one (Singapore's holding areas
-                 are nearer the Tengah air base than Changi).
+                 are nearer the Tengah air base than Changi). But when the callsign's usual
+                 destination (most frequent in the landed history from the same origin) is
+                 within HOLD_DEST_MAX_M, named after that: Dec 13 review, planes queueing for
+                 Newark circled between Philadelphia and Newark and were named PHL.
 - airport_holding  AIRPORT_HOLD_MIN or more airline planes holding near the same airport at
                  once: weather, a closed runway, congestion. One plane holding is routine
                  (~140 a day); 3+ at one airport happened ~7 times a day Nov 30-Dec 7.
@@ -59,7 +62,10 @@ Rules (thresholds measured on real OpenSky data, Nov 2026):
                  DIVERSION_SAME_AIRPORT_M from the usual destination. Dec 10 review: one more
                  gate-parked plane got through (three reports at 7,600-12,800 m, all at 0
                  m/s), so the last airborne report must also be moving at LANDING_MIN_SPEED_MS
-                 or more (a real final approach is ~70 m/s).
+                 or more (a real final approach is ~70 m/s). Dec 13 review: "never went there"
+                 looks back 7 days plus DIVERSION_WEEKLY_SLACK, since a weekly pattern (a
+                 Saturday-only routing) took off 11 minutes later than the week before and
+                 just missed a 7-day window.
 - signal_lost    a plane last seen at cruise height (>= CRUISE_M), not near an airport, 60-90
                  minutes ago, in a 1-degree square where cruising planes pass often and
                  rarely vanish (coverage_cells, previous days). OpenSky's receivers lose planes
@@ -106,6 +112,7 @@ AIRPORT_HOLD_HIGH = 6
 AIRPORT_HOLD_MERGE_M = 100_000  # holding groups this close are one event (one storm, one queue)
 HOLD_ROUTINE_DAYS = 3  # of the previous 7 with an airport_holding event: normal there
 NEAR_AIRPORT_M = 80_000
+HOLD_DEST_MAX_M = 200_000  # usual destination this close: the hold is for it
 
 DIVERSION_WINDOW = timedelta(hours=3)
 DIVERSION_MIN_USUAL = 3
@@ -117,6 +124,7 @@ DIVERSION_NEAR_M = 500_000
 # a "different" airport this close to the usual one is the same landing given the wrong name
 # (an approach position reported on the ground beside a small airfield)
 DIVERSION_SAME_AIRPORT_M = 15_000
+DIVERSION_WEEKLY_SLACK_H = 6  # weekly flights leave at slightly different times
 DIVERSION_MIN_POSITIONS = 3  # airborne reports; ghost flights have one garbled one
 LANDING_MAX_DESCENT_MS = 25  # faster from the last airborne report to the ground is a glitch
 LANDING_MIN_SPEED_MS = 30  # slower last airborne report: a parked plane's garbled report
@@ -223,6 +231,30 @@ nearest as (
     )
     where m <= {NEAR_AIRPORT_M}
     group by icao24
+),
+bound as (
+    select f.icao24, hi.dest, count(*) as n, max(hi.first_air_time) as last
+    from held as h
+    join flights as f on f.icao24 = h.icao24 and f.end_reason = 'still_flying'
+    join history as hi on hi.callsign = f.callsign and hi.origin = f.origin
+    where hi.dest is not null and hi.dest <> f.origin
+    group by all
+),
+bound_for as (
+    select b.icao24, a.iata as airport,
+        {distance_m("h.clat", "h.clon", "a.latitude", "a.longitude")} as airport_m
+    from (select icao24, arg_max(dest, (n, last)) as dest from bound group by icao24) as b
+    join held as h using (icao24)
+    join airports as a on a.iata = b.dest
+),
+named as (
+    select h.icao24,
+        case when d.airport_m <= {HOLD_DEST_MAX_M} then d.airport else n.airport end as airport,
+        case when d.airport_m <= {HOLD_DEST_MAX_M} then d.airport_m else n.airport_m end
+            as airport_m
+    from held as h
+    left join bound_for as d using (icao24)
+    left join nearest as n using (icao24)
 )
 select
     'holding' as kind, h.icao24 as subject, h.icao24, f.callsign, n.airport,
@@ -234,7 +266,7 @@ select
 from held as h
 join flights as f
     on f.icao24 = h.icao24 and f.end_reason = 'still_flying' and f.carrier is not null
-left join nearest as n on n.icao24 = h.icao24
+left join named as n on n.icao24 = h.icao24
 where f.callsign not in (
     select callsign from history
     where callsign is not null
@@ -325,6 +357,15 @@ expected as (
         list(dest) as all_dests
     from usual
     group by all
+),
+went_before as (
+    select distinct l.icao24, l.first_air_time
+    from landed_now as l
+    join history as h
+        on h.callsign = l.callsign and h.origin = l.origin and h.dest = l.dest
+        and h.landing_time < l.first_air_time
+        and h.first_air_time >= l.first_air_time
+            - interval {DEST_HISTORY_DAYS * 24 + DIVERSION_WEEKLY_SLACK_H} hour
 )
 select
     case when l.dest = l.origin then 'return' else 'diversion' end as kind,
@@ -347,6 +388,9 @@ where e.times >= {DIVERSION_MIN_USUAL} and l.dest <> e.usual_dest
     -- somewhere it never went in the 7 days, and the usual pattern still current (flown in
     -- the last 2 days): a schedule change (Southwest, Nov 29) isn't a diversion
     and not list_contains(e.all_dests, l.dest)
+    -- (returns excepted: turning back a week apart is two returns, not a timetable)
+    and (l.dest = l.origin
+        or (l.icao24, l.first_air_time) not in (select (icao24, first_air_time) from went_before))
     and e.usual_last >= l.first_air_time - interval 2 day
     and (l.dest = l.origin or {
     distance_m("a.latitude", "a.longitude", "u.latitude", "u.longitude")

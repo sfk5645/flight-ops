@@ -38,7 +38,7 @@ In the last 15 minutes before landing the error is about 3 minutes. For planes h
 
 **Tracking quality** (checked against official BTS records for three days in August 2026): our tracking finds 90% of US airline flights, and 98.7% of observed landing times are within 2 minutes of BTS's ([`docs/landing_validation.md`](docs/landing_validation.md)).
 
-**Unusual-flight alarms:** the first rules raised about 640 alarms a day, almost all noise. Tuning brought that to 58 a day (measured), and the latest round should roughly halve it again. Each round checked real cases first: planes parked at the gate sending one garbled position, signal gaps that were just receiver coverage, emergency codes followed by perfectly normal flights. Routine events are still recorded, just not raised as alarms. Two review rounds (63 alarms checked against what happened next) found holding alarms right 7 of 10 times, diversions 6 of 9 and returns 6 of 10, while airport slowdowns were 0 of 10 before their fix: see [docs/anomaly_precision.md](docs/anomaly_precision.md).
+**Unusual-flight alarms:** the first rules raised about 640 alarms a day, almost all noise. Tuning brought that to about 20 a day (measured). Each round checked real cases first: planes parked at the gate sending one garbled position, signal gaps that were just receiver coverage, emergency codes followed by perfectly normal flights. Routine events are still recorded, just not raised as alarms. Three review rounds (87 alarms checked against what happened next) took the share of real alarms from 35% to 71%; with the current rules holding alarms were right 5 of 5 times, diversions 4 of 5 and returns 3 of 5: see [docs/anomaly_precision.md](docs/anomaly_precision.md).
 
 ## How it works
 

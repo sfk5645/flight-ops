@@ -131,6 +131,23 @@ def test_landing_somewhere_new_near_the_usual_destination_is_a_diversion() -> No
     assert run([flight(dest="LAX", last_latitude=33.9, last_longitude=-118.4)], history).empty
 
 
+def test_a_weekly_routing_is_not_a_diversion() -> None:
+    # Dec 13 review: a Saturday-only routing left 11 minutes later than the week before
+    history = [usual("LGA", d) for d in (1, 2, 3)]
+    took_off = NOW - timedelta(hours=3, days=7, minutes=11)
+    last_week = {"callsign": "DAL100", "origin": "ATL", "dest": "BOS", "first_air_time": took_off,
+                 "landing_time": took_off + timedelta(hours=2)}  # fmt: skip
+    assert run([flight(dest="BOS")], [*history, last_week]).empty
+    # but not a whole day earlier: that's 8 days, outside the week
+    older = last_week | {"first_air_time": took_off - timedelta(days=1),
+                         "landing_time": took_off - timedelta(hours=22)}  # fmt: skip
+    assert run([flight(dest="BOS")], [*history, older])["kind"].tolist() == ["diversion"]
+    # a return a week after another return is still a return
+    came_back = last_week | {"dest": "ATL"}
+    back = flight(dest="ATL", last_latitude=33.6, last_longitude=-84.4)
+    assert run([back], [*history, came_back])["kind"].tolist() == ["return"]
+
+
 def test_ground_blips_and_guessed_origins_are_not_diversions() -> None:
     history = [usual("LGA", d) for d in (1, 2, 3)]
     blip = flight(dest="ATL", landing_time=NOW - timedelta(hours=2, minutes=58))
@@ -213,6 +230,23 @@ def test_holding_is_recorded_unless_the_callsign_flies_loops() -> None:
     loops = [{"callsign": "DAL100", "origin": "LGA", "dest": "LGA", "first_air_time": t,
               "landing_time": t + timedelta(hours=1)} for t in days]  # fmt: skip
     assert run([airborne], history=loops, positions=circling("a1")).empty
+
+
+def test_holding_is_named_after_where_the_plane_is_going() -> None:
+    # Dec 13 review: planes queueing for Newark circled nearer Philadelphia and were named PHL
+    airborne = flight(end_reason="still_flying", dest=None, dest_how=None, landing_time=None)
+    days = [NOW - timedelta(days=d) for d in (1, 2)]
+
+    def went_to(dest: str) -> list[dict[str, Any]]:
+        return [{"callsign": "DAL100", "origin": "ATL", "dest": dest, "first_air_time": t,
+                 "landing_time": t + timedelta(hours=2)} for t in days]  # fmt: skip
+
+    named = run([airborne], history=went_to("EWR"), positions=circling("a1"))
+    assert named["airport"].tolist() == ["EWR"]  # circling beside LGA, 27 km from EWR
+    # a usual destination far away (LAX): en-route holding, named after the nearest airport
+    assert run([airborne], history=went_to("LAX"), positions=circling("a1"))[
+        "airport"
+    ].tolist() == ["LGA"]
 
 
 def test_airport_slowdown_needs_a_working_network() -> None:

@@ -4,12 +4,13 @@ The anomaly detector raises alarms about unusual flights and airports, worldwide
 
 **Precision** = of the alarms reviewed, the share that were real. It says nothing about anomalies the detector missed (recall). Nothing labels those for free.
 
-Measured December 2026 in two review rounds:
+Measured December 2026 in three review rounds:
 
 - Round 1, Dec 8: alarms raised Dec 6–8.
 - Round 2, Dec 10: alarms raised Dec 8–10, after round 1's fixes.
+- Round 3, Dec 13: alarms raised Dec 10–13, after round 2's fixes.
 
-That's 63 verdicts in all.
+That's 87 verdicts in all.
 
 ## How alarms were reviewed
 
@@ -22,24 +23,25 @@ Each alarm was judged against evidence gathered after it was raised:
 - **Traffic:** takeoffs and landings at the airport, compared with the same hour on ordinary days of the same weekday.
 - **History:** where the same flight number usually goes, and whether the airport sees the same pattern every day.
 
-**Who judged:** the owner judged the 10 diversions and returns in round 1. The other 53 verdicts were made by an AI assistant working from the evidence above, and each one's note records the reasoning. Alarms whose evidence was inconclusive were left unjudged (5 in all).
+**Who judged:** the owner judged the 10 diversions and returns in round 1. The other 77 verdicts were made by an AI assistant working from the evidence above, and each one's note records the reasoning. Alarms whose evidence was inconclusive were left unjudged (6 in all).
 
 A verdict is saved through the API (`POST /anomalies/{event_id}/feedback`) and kept forever in `feedback/anomaly_labels/`. `GET /anomalies/precision` recomputes the table.
 
 ## Results
 
-| Alarm | What it means | Round 1 | Round 2 | Both |
-|---|---|---|---|---|
-| Airport holding | 3+ airline planes circling near one airport | 4/5 | 3/5 | **7/10** |
-| Diversion | Landed somewhere its flight number never goes, near its usual destination | 2/5 | 4/4 | **6/9** |
-| Return | Landed back where it took off | 2/5 | 4/5 | **6/10** |
-| Unusual track (model) | Isolation Forest: path unlike others on its route | 3/4 | 0/4 | **3/8** |
-| Landed outside predicted range | Landing 30+ min outside the in-flight model's P10–P90 | 1/5 | 1/5 | **2/10** |
-| Airport slowdown | Departures under 40% of normal for 3 hours | 0/5 | 0/5 | **0/10** |
-| Signal lost | Vanished at cruise in a well-covered area | 0/1 | 0/1 | **0/2** |
-| Emergency squawk | 7700/7600 in recent reports | 0/4 | (no longer an alarm) | **0/4** |
+| Alarm | What it means | Round 1 | Round 2 | Round 3 | All |
+|---|---|---|---|---|---|
+| Airport holding | 3+ airline planes circling near one airport | 4/5 | 3/5 | 5/5 | **12/15** |
+| Diversion | Landed somewhere its flight number never goes, near its usual destination | 2/5 | 4/4 | 4/5 | **10/14** |
+| Return | Landed back where it took off | 2/5 | 4/5 | 3/5 | **9/15** |
+| Landed outside predicted range | Landing 30+ min outside the in-flight model's P10–P90 | 1/5 | 1/5 | 3/4 | **5/14** |
+| Unusual track (model) | Isolation Forest: path unlike others on its route | 3/4 | 0/4 | 2/5 | **5/13** |
+| Airport slowdown | Departures under 40% of normal for 3 hours | 0/5 | 0/5 | (none raised) | **0/10** |
+| Signal lost | Vanished at cruise in a well-covered area | 0/1 | 0/1 | (none raised) | **0/2** |
+| Emergency squawk | 7700/7600 in recent reports | 0/4 | (no longer an alarm) | | **0/4** |
+| **All** | | **12/34 (35%)** | **12/29 (41%)** | **17/24 (71%)** | **41/87** |
 
-**Overall: 24 of 63 real (38%).** The samples are small (about 5 per kind per round), so one verdict moves a kind's precision by 10–20 points. Read these as "mostly right", "mixed" or "mostly wrong", not as exact rates.
+The rounds measure different versions of the rules, so the last column mixes them; round 3 is the current rules. The samples are small (about 5 per kind per round), so one verdict moves a kind's precision by 10–20 points. Read these as "mostly right", "mixed" or "mostly wrong", not as exact rates.
 
 ### What the real alarms were
 
@@ -52,7 +54,8 @@ A verdict is saved through the API (`POST /anomalies/{event_id}/feedback`) and k
   - Others that matched no schedule pattern.
 - **Returns:** planes that climbed out and came back to their origin.
 - **Unusual track:** aborted approaches followed by a landing at another airport.
-- **Outside predicted range:** a flight held up by fog at Sacramento.
+- **Outside predicted range:** flights held up by fog at Sacramento, a thunderstorm at Charlotte, and 40 minutes of low-level vectoring at Nashville.
+- **Round 3** also caught Newark's arrival delays on a Saturday evening (13 planes circling, and a San Diego–Newark flight landing in Philadelphia), snow at Missoula (a Seattle flight turned back), a flight that missed Queenstown and landed in Christchurch, and San Jose's low cloud (a 75-minute hold).
 
 ### Why the false alarms happened
 
@@ -65,6 +68,9 @@ A verdict is saved through the API (`POST /anomalies/{event_id}/feedback`) and k
 | Airport slowdown | **A wrong "normal"** inflated by Thanksgiving traffic, **quiet late evenings**, and a 3-day **gap in OpenSky's coverage** at Honolulu (zero takeoffs seen, while flights operated). |
 | Emergency squawk | Every plane flew on normally. Emergency codes in OpenSky are mostly brief garbled signals. |
 | Signal lost | Planes that landed out of coverage (e.g. in Sicily). |
+| Diversion (round 3) | **Weekly schedules.** A Southwest flight takes a different route every Saturday; last Saturday's trip was 11 minutes outside the 7-day window. |
+| Return / unusual track (round 3) | **Stops out of coverage.** Bush planes in Alaska, a small Costa Rican airline, a charter jet and an air force flight landed somewhere the receivers can't see, and tracking merged the two legs into one odd-looking flight. |
+| Holding (round 3) | **Wrong airport name.** The alarms were real, but planes queueing for Newark circled nearer Philadelphia or Baltimore and were named after those. |
 
 **A correction:** round 1 first marked 5 airport slowdowns as real. They compared Southwest's evening takeoffs with the Monday after Thanksgiving. Against ordinary weekdays the numbers were normal (254 takeoffs vs 653 that Monday), so all 5 were changed to false in round 2.
 
@@ -92,6 +98,15 @@ Every fix was back-tested on the stored alarms from Dec 1–9 before it went liv
 | Outside predicted range: skip local flights, and predictions made from a position far off the route (origin → position → destination more than 2× the route + 300 km) | About 12/day → about 4/day |
 | Airport holding: an airport with this alarm on 3+ of the previous 7 days is recorded as info | Starts working once a week of history exists (mid-December) |
 
+**After round 3** (Dec 13):
+
+| Fix | Back-test |
+|---|---|
+| Diversion: "never went there" looks back 7 days plus 6 hours, so last week's same-weekday trip counts (returns excepted: two returns a week apart are still returns) | Dropped 5 of 174 diversion alarms (Dec 1–13), including the false one; none of the others had been judged |
+| Holding: named after the airport the plane usually flies to, when that's within 200 km of where it circles | Saturday 23:15 UTC: one Newark alarm (13 planes) instead of Newark plus Philadelphia; Fort Pierce and Homestead holds become Miami, Tijuana becomes San Diego |
+
+Not fixed: stops out of coverage. From positions alone, a plane descending near an airport and climbing away looks the same whether it landed unseen or went around, and the go-arounds (Tallinn, Queenstown) were real alarms.
+
 **No alarm judged real was removed by any fix.**
 
 Alarm volume:
@@ -101,13 +116,14 @@ Alarm volume:
 | First version (Nov 30–Dec 3) | ~650 |
 | After the first false-alarm pass (Dec 4–6) | ~270 |
 | Round 1 fixes | ~58 |
-| Round 2 fixes, back-tested | ~25 |
+| Round 2 fixes (measured Dec 10–12) | ~20 |
 
 ## Limits
 
-- **Small samples.** 63 verdicts across 8 kinds. Slowdown and signal lost have no real alarm yet, so the fixes may have made them quiet rather than right. More reviews will tell.
+- **Small samples.** 87 verdicts across 8 kinds. Slowdown and signal lost have no real alarm yet, so the fixes may have made them quiet rather than right. More reviews will tell.
 - **Precision only.** Missed anomalies aren't measured.
 - **Most verdicts are not the owner's.** They were made from evidence with written reasons, and one mistake (the Thanksgiving comparison) was caught and corrected. A second reviewer would catch others.
+- **Stops out of coverage** still make false returns and unusual tracks for small operators (see above).
 - **OpenSky's data limits what's possible.** It has no position-accuracy fields, so GPS interference can't be detected. Garbled reports still slip through when two arrive in a row.
 
 ## Reproduce
