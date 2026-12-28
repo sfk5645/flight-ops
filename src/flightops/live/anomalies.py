@@ -17,6 +17,7 @@ Outputs:
 
 import hashlib
 import logging
+import math
 from datetime import date, datetime, timedelta
 
 import pandas as pd
@@ -26,6 +27,7 @@ from flightops.features.inflight import cached_history, latest_tracked_day
 from flightops.features.predep import HISTORY_KEY, bts_carriers, cached_traffic_normal
 from flightops.live.window import raw_snapshots
 from flightops.models.anomaly.rules import (
+    AIRPORT_HOLD_MERGE_M,
     FLAG_COLUMNS,
     HIJACK,
     HOLD_ROUTINE_DAYS,
@@ -93,24 +95,46 @@ def event_id(kind: str, subject: str, first_seen: datetime) -> str:
     return hashlib.sha1(text.encode()).hexdigest()[:16]
 
 
+def _km_apart(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    a = (math.sin((p2 - p1) / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2)  # fmt: skip
+    return 6371.0 * 2 * math.asin(math.sqrt(a))
+
+
 def update_events(
     previous: pd.DataFrame, flags: pd.DataFrame, now: datetime
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """(events after this run, the current flags with their event_id and first_seen).
 
     `previous`: events of today and yesterday as stored. An event continues when its kind and
-    subject flag again within EVENT_GAP of its last sighting."""
+    subject flag again within EVENT_GAP of its last sighting. An airport_holding alarm also
+    continues an open one within AIRPORT_HOLD_MERGE_M: the group is named after its busiest
+    airport, which can change mid-event (Dec 24: one New York storm became a LaGuardia alarm,
+    then a second one for Newark when Newark had more planes holding)."""
     events = previous.copy()
     current = []
+    used: set[int] = set()
     for flag in flags.to_dict("records"):
         open_ = events[
             (events["kind"] == flag["kind"])
-            & (events["subject"] == flag["subject"])
             & (events["last_seen"] >= now - EVENT_GAP)
+            & ~events.index.isin(used)
         ] if len(events) else events  # fmt: skip
-        if len(open_):
-            i = open_.index[0]
-            for column in ("latitude", "longitude", "altitude_m", "detail", "severity"):
+        same = open_[open_["subject"] == flag["subject"]] if len(open_) else open_
+        if not len(same) and flag["kind"] == "airport_holding" and len(open_):
+            near = [
+                i for i, e in open_.iterrows()
+                if pd.notna(e["latitude"]) and pd.notna(flag["latitude"])
+                and _km_apart(e["latitude"], e["longitude"], flag["latitude"], flag["longitude"])
+                <= AIRPORT_HOLD_MERGE_M / 1000
+            ]  # fmt: skip
+            same = open_.loc[near[:1]]
+        if len(same):
+            i = same.index[0]
+            used.add(i)
+            for column in ("subject", "airport", "latitude", "longitude", "altitude_m", "detail",
+                           "severity"):  # fmt: skip
                 events.at[i, column] = flag[column]
             events.at[i, "last_seen"] = now
             events.loc[i, "runs"] = events.loc[i, "runs"] + 1

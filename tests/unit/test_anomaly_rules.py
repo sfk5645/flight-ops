@@ -281,6 +281,25 @@ def test_events_continue_while_flagged_and_restart_after_a_gap() -> None:
     assert len(much_later) == 2
 
 
+def test_a_holding_alarm_continues_when_its_busiest_airport_changes() -> None:
+    # Dec 24: one New York storm was named LGA, then EWR (27 km away) once EWR had more planes
+    def holding(airport: str, lat: float, lon: float) -> pd.DataFrame:
+        return pd.DataFrame([{"kind": "airport_holding", "subject": airport, "icao24": None,
+                              "callsign": None, "airport": airport, "latitude": lat,
+                              "longitude": lon, "altitude_m": None, "detail": airport,
+                              "severity": "high"}])  # fmt: skip
+
+    empty = pd.DataFrame(columns=[*holding("LGA", 0, 0).columns, "event_id", "first_seen",
+                                  "last_seen", "runs"])  # fmt: skip
+    events, first = update_events(empty, holding("LGA", 40.78, -73.87), NOW)
+    events, later = update_events(events, holding("EWR", 40.69, -74.17), NOW + timedelta(minutes=5))
+    assert len(events) == 1 and later["event_id"].iloc[0] == first["event_id"].iloc[0]
+    assert events[["airport", "runs"]].values.tolist() == [["EWR", 2]]
+    # a holding alarm far away (Boston, ~300 km) is its own event
+    events, _ = update_events(events, holding("BOS", 42.37, -71.01), NOW + timedelta(minutes=10))
+    assert len(events) == 2
+
+
 def test_three_airline_planes_holding_at_one_airport_is_an_alarm() -> None:
     planes = [f"h{i}" for i in range(3)]
     flights = [flight(icao24=p, callsign=f"DAL{i}", end_reason="still_flying", dest=None,
