@@ -36,7 +36,11 @@ jobs:
       - name: Audit dependencies for known vulnerabilities
         run: |
           uv export --format requirements-txt --no-emit-project --quiet > "$RUNNER_TEMP/requirements.txt"
-          uvx pip-audit --disable-pip -r "$RUNNER_TEMP/requirements.txt"
+          # GHSA-fhjh-xqqj-cjf5 (LightGBM <= 4.7.0, no fixed release yet, Dec 2026): out-of-bounds
+          # write when a crafted text model computes SHAP contributions. We never compute SHAP
+          # (no pred_contrib) and only load our own models (DagsHub registry, own R2 bucket).
+          # Drop this ignore once a fixed LightGBM is out.
+          uvx pip-audit --disable-pip -r "$RUNNER_TEMP/requirements.txt" --ignore-vuln GHSA-fhjh-xqqj-cjf5
 
       # Compiles every dbt model and test without touching R2 (dummy credentials).
       - name: dbt parse
