@@ -85,10 +85,13 @@ Rules (thresholds measured on real OpenSky data, Nov 2026):
                  gap at Honolulu (0 takeoffs, and 0 landings too). So only windows ending
                  SLOWDOWN_FIRST_HOUR-SLOWDOWN_LAST_HOUR local, and only while landings are still
                  seen (at least SLOWDOWN_MIN_LANDINGS_RATIO of their normal): an airport we
-                 can't see at all is a coverage gap.
+                 can't see at all is a coverage gap. Dec 27 review: on Christmas Day five
+                 airports "slowed" to 40-60% of a normal Friday, all day, in clear weather (the
+                 network ran at 82%): a thin holiday schedule, planned. On THIN_SCHEDULE_HOLIDAYS
+                 (local date at the airport) a slowdown is recorded as info.
 """
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pyarrow as pa
 
@@ -146,6 +149,7 @@ SLOWDOWN_RATIO = 0.4
 SLOWDOWN_MIN_NORMAL = 15
 NETWORK_MIN_RATIO = 0.7
 SLOWDOWN_FIRST_HOUR = 8  # local hour the 3-hour window ends (05:00-08:00 is the first one)
+THIN_SCHEDULE_HOLIDAYS = ("Thanksgiving", "Christmas Day", "New Year's Day", "Independence Day")
 SLOWDOWN_LAST_HOUR = 21  # (18:00-21:00 the last)
 SLOWDOWN_MIN_LANDINGS_RATIO = 0.4
 
@@ -473,7 +477,7 @@ now_vs_normal as (
     select a.iata as airport, a.latitude, a.longitude,
         coalesce(m.deps, 0) as deps, n.deps_3h_normal as normal,
         coalesce(l.arrs, 0) as arrs, n.arrs_3h_normal as arrs_normal,
-        n.hour_local
+        n.hour_local, timezone(a.tz, $window_end)::date in (select day from holidays) as holiday
     from normal as n
     join airports as a on a.iata = n.airport
     left join moves as m on m.airport = n.airport
@@ -487,8 +491,10 @@ network as (
 select
     'airport_slowdown' as kind, airport || '@' || strftime($window_end, '%Y%m%d%H') as subject,
     null as icao24, null as callsign, airport, latitude, longitude, null::double as altitude_m,
-    deps || ' takeoffs in the last 3 hours, normally ' || round(normal)::int as detail,
-    case when deps <= normal * 0.2 then 'high' else 'medium' end as severity
+    deps || ' takeoffs in the last 3 hours, normally ' || round(normal)::int
+        || case when holiday then ', on a holiday (thin schedule)' else '' end as detail,
+    case when holiday then 'info' when deps <= normal * 0.2 then 'high' else 'medium' end
+        as severity
 from now_vs_normal
 where normal >= {SLOWDOWN_MIN_NORMAL} and deps < normal * {SLOWDOWN_RATIO}
     and (select ratio from network) >= {NETWORK_MIN_RATIO}
@@ -510,6 +516,7 @@ def detect(
     airports: pa.Table,
     bts_carriers: list[str],
     routine_holding: list[str] | None = None,
+    holidays: list[date] | None = None,
 ) -> pa.Table:
     """Every rule's flags at `now` (the newest snapshot time), as one table (FLAG_COLUMNS).
 
@@ -518,7 +525,8 @@ def detect(
     latitude, longitude, baro_altitude, geo_altitude); history: landed flights of the previous
     days (features.inflight.cached_history); normal: features.predep traffic normal; coverage:
     coverage_cells(); airports: silver/airports; routine_holding: airports with an
-    airport_holding event on HOLD_ROUTINE_DAYS or more of the previous 7 days."""
+    airport_holding event on HOLD_ROUTINE_DAYS or more of the previous 7 days; holidays: dates
+    of THIN_SCHEDULE_HOLIDAYS."""
     con = connect()
     recent = positions.filter(
         pa.compute.greater_equal(
@@ -535,6 +543,7 @@ def detect(
     con.register("bts_carriers", pa.table({"carrier": bts_carriers}))
     routine = pa.array(routine_holding or [], pa.string())
     con.register("routine_holding", pa.table({"airport": routine}))
+    con.register("holidays", pa.table({"day": pa.array(holidays or [], pa.date32())}))
     end = now.replace(minute=0, second=0, microsecond=0)
     holds = con.sql(_HOLDING, params={"since": now - HOLD_WINDOW}).to_arrow_table()
     con.register("holds", holds)

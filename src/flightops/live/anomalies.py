@@ -24,7 +24,12 @@ import pandas as pd
 import pyarrow as pa
 
 from flightops.features.inflight import cached_history, latest_tracked_day
-from flightops.features.predep import HISTORY_KEY, bts_carriers, cached_traffic_normal
+from flightops.features.predep import (
+    HISTORY_KEY,
+    HOLIDAYS_KEY,
+    bts_carriers,
+    cached_traffic_normal,
+)
 from flightops.live.window import raw_snapshots
 from flightops.models.anomaly.rules import (
     AIRPORT_HOLD_MERGE_M,
@@ -32,6 +37,7 @@ from flightops.models.anomaly.rules import (
     HIJACK,
     HOLD_ROUTINE_DAYS,
     SQUAWK_LOOKBACK,
+    THIN_SCHEDULE_HOLIDAYS,
     coverage_cells,
     detect,
 )
@@ -162,6 +168,12 @@ def routine_holding(lake: LakeStorage, today: date) -> list[str]:
     return sorted(a for a, seen in days.items() if len(seen) >= HOLD_ROUTINE_DAYS)
 
 
+def thin_schedule_days(lake: LakeStorage) -> list[date]:
+    """Dates of THIN_SCHEDULE_HOLIDAYS from gold/us_holidays (rules.py: airport_slowdown)."""
+    table = lake.read_parquet(HOLIDAYS_KEY).to_pandas()
+    return list(table.loc[table["name"].isin(THIN_SCHEDULE_HOLIDAYS), "holiday_date"])
+
+
 def run(
     lake: LakeStorage, now: datetime, positions: pa.Table, flights: pa.Table, airports: pa.Table
 ) -> pd.DataFrame:
@@ -182,6 +194,7 @@ def run(
         airports=airports,
         bts_carriers=carriers,
         routine_holding=routine_holding(lake, now.date()),
+        holidays=thin_schedule_days(lake),
     ).to_pandas()
     hijack = squawks.filter(pa.compute.equal(squawks.column("squawk"), HIJACK))
     if hijack.num_rows:

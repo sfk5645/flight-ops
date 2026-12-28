@@ -74,6 +74,7 @@ def run(
     covered: tuple[int, int] = (0, 0),
     normal_arrs: dict[str, float] | None = None,
     routine_holding: list[str] | None = None,
+    holidays: list[Any] | None = None,
 ) -> pd.DataFrame:
     squawk_schema = pa.schema([f for f in SCHEMA if f.name in (
         "snapshot_time", "icao24", "callsign", "squawk", "on_ground", "latitude", "longitude",
@@ -101,6 +102,7 @@ def run(
         airports=AIRPORTS,
         bts_carriers=["DL"],
         routine_holding=routine_holding,
+        holidays=holidays,
     ).to_pandas()
 
 
@@ -266,6 +268,10 @@ def test_airport_slowdown_needs_a_working_network() -> None:
     assert run(takeoffs("ATL", 2), normal_deps=normal).empty
     # no landings seen either (normally 20): we can't see the airport, a coverage gap
     assert run([*takeoffs("ATL", 2), *busy], normal_deps=normal, normal_arrs={"ATL": 20.0}).empty
+    # on Christmas Day a thin schedule is planned: recorded, not an alarm (Dec 27 review)
+    holiday = run([*takeoffs("ATL", 2), *busy], normal_deps=normal, holidays=[NOW.date()])
+    assert holiday[["kind", "severity"]].values.tolist() == [["airport_slowdown", "info"]]
+    assert holiday["detail"].iloc[0].endswith("on a holiday (thin schedule)")
 
 
 def test_events_continue_while_flagged_and_restart_after_a_gap() -> None:

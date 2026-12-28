@@ -108,7 +108,7 @@ def paths(lake: LakeStorage, events: pd.DataFrame, now: datetime) -> dict[str, l
     for hour in sorted(hours):
         try:
             table = window_positions(lake, hour, hour + HOUR - timedelta(seconds=1))
-        except FileNotFoundError:
+        except (FileNotFoundError, pa.ArrowInvalid):  # hour pruned (kept 4 days) or not yet written
             continue
         if table.num_rows:
             parts.append(table.filter(pc.is_in(table.column("icao24"), planes)).to_pandas())
