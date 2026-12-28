@@ -64,7 +64,9 @@ DAILY_RULES: dict[str, int] = {
     "bronze/opensky_hourly/": 4,
     "silver/dest_history/": 3,
     "silver/inflight_predictions/": 4,
-    "silver/inflight_predictions_daily/": 30,
+    # graded days (~17 MB each): shadow_check looks back 14 days at most; the daily scores
+    # (gold/inflight_live_scores) keep the long view. 30 days made ~1 GB (Dec 27)
+    "silver/inflight_predictions_daily/": 14,
     "silver/inflight_shadow/": 4,
     # hourly samples of live in-flight inputs (~2 MB a day) and the daily drift scores
     "silver/inflight_inputs/": 14,
@@ -79,7 +81,7 @@ DAILY_RULES: dict[str, int] = {
     # live airport weather (aviationweather.gov, flows/live_weather.py): ~1 MB a day
     "bronze/awc_metar/": 90,
     "silver/airport_weather_live/": 90,
-    "silver/inflight_shadow_daily/": 30,
+    "silver/inflight_shadow_daily/": 14,
     "gold/inflight_live_scores/": 90,
 }
 
