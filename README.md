@@ -16,25 +16,25 @@ A side project that predicts US flight delays and spots unusual flight behavior 
 
 All numbers were measured on data the models never trained on. Details are in [`docs/model_card.md`](docs/model_card.md).
 
-**Pre-departure delay** (1 hour before departure, US domestic, test months Jun–Aug 2026, 1.8M flights)
+**Pre-departure delay** (1 hour before departure, US domestic, test months Aug–Oct 2026, 1.78M flights)
 
 | Predictor | Typical error (P50) | Within 15 min | Range catches the answer |
 |---|---|---|---|
-| Always "on time" | 30.1 min | 50.1% | 78.2% |
-| Route + hour history | 29.2 min | 57.4% | 76.7% |
-| **LightGBM quantile model** | **25.3 min** | **59.5%** | **79.8%** |
+| Always "on time" | 26.7 min | | |
+| Route + hour history | 25.5 min | | |
+| **LightGBM quantile model (v6)** | **22.1 min** | **63.9%** | **78.8%** |
 
-Even knowing the *actual* departure delay only gets you to about 10 minutes, so low 20s is a realistic target before takeoff.
+Even knowing the *actual* departure delay only gets you to about 10 minutes, so low 20s is a realistic target before takeoff. Live, 15 of the 51 inputs come from our own tracking instead of BTS; measured on a month both cover, that costs 0.3 minutes ([`docs/predep_skew.md`](docs/predep_skew.md)).
 
-**Time to landing** (planes in the air, test days Dec 2–7 2026, 970k moments)
+**Time to landing** (planes in the air)
 
 | Predictor | Typical error (P50) | Within 5 min | Range catches the answer |
 |---|---|---|---|
-| Route's usual air time − time flown | 29.4 min | 29.8% | 71.3% |
-| Model v3 (current champion) | 6.9 min | 65.2% | 75.7% |
-| **Model v4 (+ destination weather, newer data)** | **6.5 min** | **67.0%** | **79.5%** |
+| Route's usual air time − time flown (test days Dec 2–7) | 29.4 min | 29.8% | 71.3% |
+| Model v3, live Dec 10–26 (8.3M predictions) | 6.8 min | 65.7% | 75.1% |
+| **Model v4, live Dec 10–26 (same predictions)** | **6.5 min** | **67.5%** | **79.4%** |
 
-In the last 15 minutes before landing the error is about 3 minutes. For planes heading into a thunderstorm, v4 cuts the error from 12.5 to 11.0 minutes, and its range catches the landing 73% of the time instead of 53%. v4 is in shadow mode now (see below).
+v4 adds destination weather and newer data. It ran in shadow mode next to v3 for 17 days, beat it every day, and replaced it on Dec 27. In the last 15 minutes before landing the error is about 2.5 minutes. For planes heading into a thunderstorm, v4 cuts the error from 12.5 to 11.0 minutes, and its range catches the landing 73% of the time instead of 53%.
 
 **Tracking quality** (checked against official BTS records for three days in August 2026): our tracking finds 90% of US airline flights, and 98.7% of observed landing times are within 2 minutes of BTS's ([`docs/landing_validation.md`](docs/landing_validation.md)).
 

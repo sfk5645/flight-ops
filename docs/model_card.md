@@ -5,17 +5,18 @@ Flight Ops has two delay models. Both are LightGBM quantile models. Each one pre
 | | Pre-departure | In-flight |
 |---|---|---|
 | Registered name (MLflow on DagsHub) | `predep-delay` | `inflight-landing` |
-| Champion | version 4 | version 3 |
+| Champion | version 6 (since Dec 27, 2026) | version 4 (since Dec 27, 2026) |
 | Predicts | Minutes late at arrival, 1 hour before scheduled departure | Minutes until a plane in the air lands |
 | Covers | US domestic flights of the airlines that report to BTS | Every tracked plane flying to a US airport in BTS |
-| Typical error (P50 MAE) | **25.3 min** | **6.3 min** (2.9 in the last 15 min) |
-| Range contains the answer | 79.8% | 80.0% |
+| Typical error (P50 MAE), test period | **22.1 min** (Aug–Oct 2026) | **6.5 min** (Dec 2–7, 2026; 3.1 in the last 15 min) |
+| Typical error, live | not graded live (BTS publishes ~2 months late); live inputs cost +0.3 min (`docs/predep_skew.md`) | **6.5 min** over 8.3M live predictions, Dec 10–26 |
+| Range contains the answer | 78.8% | 79.5% test, 79.4% live |
 
-Numbers were measured November 2026 on test periods the model never saw while training.
+Test numbers are on periods the model never saw while training.
 
 ---
 
-## Pre-departure: `predep-delay` v4
+## Pre-departure: `predep-delay` v6
 
 ### What it does
 
@@ -23,16 +24,16 @@ Given a flight's carrier, route and scheduled times (entered by the user from th
 
 ### Data
 
-- **Labels:** BTS On-Time Performance (`ArrDelay`), Sep 2024 to Aug 2026.
+- **Labels:** BTS On-Time Performance (`ArrDelay`), the latest 24 published months (Nov 2024 to Oct 2026).
 - **Split by month, never random:**
 
 | Part | Months | Flights |
 |---|---|---|
-| Train | Jan 2025 – Feb 2026 | 7.90M |
-| Validate (early stopping, range calibration) | Mar – May 2026 | 1.79M |
-| Test (final score) | Jun – Aug 2026 | 1.80M |
+| Train | Jan 2025 – Apr 2026 | 9.08M |
+| Validate (early stopping, range calibration) | May – Jul 2026 | 1.81M |
+| Test (final score) | Aug – Oct 2026 | 1.78M |
 
-  Training starts in Jan 2025 because the delay-history inputs need 3 published months behind them.
+  Training starts in Jan 2025 because the delay-history inputs need 3 published months behind them. Each new BTS month moves the whole split forward one month (`flows/monthly_refresh.py`).
 - **Inputs (51), from `gold/training_set`:**
 
 | Group | Examples |
@@ -50,31 +51,37 @@ Given a flight's carrier, route and scheduled times (entered by the user from th
 
 | Predictor | P50 error (min) | Within 5 min | Within 15 min | In range | Range width (min) | Pinball |
 |---|---|---|---|---|---|---|
-| Always 0 min late | 30.05 | 17.6% | 50.1% | 78.2% | 70.0 | 11.14 |
-| Route + hour history | 29.19 | 24.0% | 57.4% | 76.7% | 63.1 | 10.65 |
-| **LightGBM v4** | **25.29** | **23.4%** | **59.5%** | **79.8%** | **55.8** | **9.08** |
+| Always 0 min late | 26.65 | | | | | |
+| Route + hour history | 25.50 | | | | | |
+| Champion before it (v5), same months | 22.09 | | | | | 7.91 |
+| **LightGBM v6** | **22.05** | **26.1%** | **63.9%** | **78.8%** | **45.4** | **7.90** |
 
-The model's range is narrower than the baselines' and catches the answer more often.
+Errors depend a lot on the months tested: v4, tested on Jun–Aug 2026, scored 25.29 against baselines of 30.05 and 29.19. Compare models on the same months, as the gates do.
 
 **Floor:** even knowing the *actual* departure delay gives an error of about 10 minutes, so a pre-departure error below ~10 is not reachable. Low 20s is a realistic goal.
 
+### Live: training/serving skew
+
+15 of the 51 inputs (traffic, today's lateness, the inbound plane) come from BTS in training but from our own tracking live. On Oct 29–31, 2026 (57,584 flights, a month both BTS and our tracking cover), the live versions cost **0.3 min** of P50 error (18.10 → 18.39) and no range coverage. Details: `docs/predep_skew.md`. The other 36 inputs are computed identically, row for row (`flows/check_predep_inputs.py`).
+
 ### Where it is weak
 
-- **Very late flights.** Flights 60+ minutes late are 10.5% of flights but about half of all error. The P50 is a median, so it stays cautious; the P90 is where those show up.
-- **Inbound plane not seen.** When the guessed inbound plane hasn't been seen by prediction time (about 7% of flights), the error is about 49 min, against 66 for the baseline. That situation is itself a warning sign.
+- **Very late flights.** Flights 60+ minutes late are about 10% of flights but about half of all error. The P50 is a median, so it stays cautious; the P90 is where those show up.
+- **Inbound plane not seen.** When the guessed inbound plane hasn't been seen by prediction time (about 7% of flights), the error is about 49 min, against 66 for the baseline. That situation is itself a warning sign. Live, tracking has no inbound guess about twice as often as training (11% vs 5%).
 - **Thunderstorms.** About 3% of flights, error about 48 min.
 - **Evening flights.** Error rises through the day (19 min in the morning, 35 in the evening) as delays pile up.
-- **Training/serving skew still to measure.** Training builds the inbound guess and today's lateness from BTS. Live, they come from our own tracking, which finds about 90% of flights. Live accuracy will likely be somewhat worse than the test score.
+
+(Slices measured on v4's test months; the pattern holds for later versions.)
 
 ### Common-sense rules
 
 The model is forced to respect three directions (LightGBM monotone constraints on the P50):
 
-| Rule | Test result (every sampled row) |
+| Rule | v6 test result (every sampled row) |
 |---|---|
-| A thunderstorm at the destination never makes a flight predicted earlier | 0 of 4,907 rows wrong; average +13.6 min |
-| A thunderstorm at the origin never makes a flight predicted earlier | 0 of 4,934 rows wrong; average +22.7 min |
-| An inbound plane 30 min later never makes a flight predicted earlier | 0 of 4,847 rows wrong; average +7.0 min |
+| A thunderstorm at the destination never makes a flight predicted earlier | 0 of 4,929 rows wrong; average +14.9 min |
+| A thunderstorm at the origin never makes a flight predicted earlier | 0 of 4,935 rows wrong; average +24.0 min |
+| An inbound plane 30 min later never makes a flight predicted earlier | 0 of 4,821 rows wrong; average +6.8 min |
 
 Without these rules (v1), 7.7% of flights got earlier with a destination storm, and 8.7% got earlier with a later inbound plane (worst −24 min). The rules cost 0.06 min of P50 error.
 
@@ -82,7 +89,7 @@ Without these rules (v1), 7.7% of flights got earlier with a destination storm, 
 
 ---
 
-## In-flight: `inflight-landing` v3
+## In-flight: `inflight-landing` v4
 
 ### What it does
 
@@ -90,61 +97,72 @@ Every tracked plane gets a prediction, every 15 minutes in training (every 5 min
 
 ### Data
 
-- **Positions:** adsb.lol daily history (Oct 22 – Nov 20, 2026) and our own OpenSky collection (Nov 21), one point per flight every 15 minutes.
+- **Positions:** adsb.lol daily history (Oct 22 – Nov 20, 2026) and our own OpenSky collection (Nov 21 on), one point per flight every 15 minutes.
 - **Labels:** the landing time our tracking detects. Checked against BTS in `docs/landing_validation.md`: 98.7% of seen landings within 2 minutes.
 - **Split by takeoff day, never random:**
 
 | Part | Days | Moments |
 |---|---|---|
-| Train | Oct 22 – Nov 10 | 3.49M |
-| Validate | Nov 11 – 15 | 0.84M |
-| Test | Nov 16 – 21 | 1.13M |
+| Train | Oct 22 – Nov 26 | 6.27M |
+| Validate | Nov 27 – Dec 1 | 0.81M |
+| Test | Dec 2 – 7 (all OpenSky, the live feed) | 0.97M |
 
-- **Inputs (17):**
+- **Inputs (24):**
 
 | Group | Inputs |
 |---|---|
 | Flight | carrier, origin, expected destination, destination local hour and weekday |
 | Position | altitude, ground speed, vertical rate, distance to destination, heading away from it, distance ÷ speed |
-| Progress | minutes flown, whether takeoff was seen, the route's usual air time (BTS, lagged 3 months), its remaining part, how many flights land at the destination that hour |
+| Progress | minutes flown, whether takeoff was seen, the route's usual air time (BTS, lagged 3 months) and flight count, its remaining part, how many flights land at the destination that hour |
+| Destination weather | latest METAR at the expected destination (≥ 10 min old, as live): flight category and its change in 3 h, thunderstorm, snow/ice, wind, gusts, report age |
 
 - **Destination is a guess.** A plane doesn't broadcast where it's going. The destination is the one this callsign most often flew to from this origin over the previous 7 days, using only flights that had already landed. The guess is right 95.5% of the time (98% for US airlines). Flights with no guess get no prediction.
-- **Point-in-time correctness:** a dbt test recomputes 300 sampled rows (destination guess, route air time, minutes flown). Deliberately breaking the BTS lag makes it fail on 209 of 300 rows.
+- **Point-in-time correctness:** a dbt test recomputes 300 sampled rows (destination guess, route air time, minutes flown, weather report age). Deliberately breaking the BTS lag makes it fail on 209 of 300 rows.
+- **Live parity:** the live input code reproduces the training rows for the same plane at the same moment: 15 of 17 position and progress inputs identical every time, minutes flown differing on 0.06% (`docs/inflight_parity.md`).
 
-### How accurate it is (test days)
+### How accurate it is
+
+**Test days** (Dec 2–7):
 
 | Predictor | P50 error (min) | Within 5 min | Within 15 min | In range | Range width (min) | Pinball |
 |---|---|---|---|---|---|---|
-| Distance ÷ speed | 34.00 | 15.4% | 63.2% | 79.3% | 46.1 | 14.26 |
-| Route's usual air time − time flown | 17.44 | 39.2% | 79.1% | 80.0% | 32.0 | 7.12 |
-| **LightGBM v3** | **6.33** | **69.7%** | **91.1%** | **80.0%** | **10.9** | **2.13** |
+| Route's usual air time − time flown | 29.4 | 29.8% | | 71.3% | | |
+| Champion before it (v3) | 6.93 | 65.2% | | 75.7% | | 2.33 |
+| **LightGBM v4** | **6.54** | **67.0%** | **90.6%** | **79.5%** | **12.4** | **2.18** |
 
-**By minutes left to landing:**
+**Live, side by side** (shadow mode, Dec 10–26, 8.3M predictions graded against real landings): v4 was better on every one of the 17 days.
 
-| Minutes left | P50 error (min) | Within 5 min | In range |
+| Model | P50 error | Within 5 min | In range | Pinball |
+|---|---|---|---|---|
+| v3 | 6.84 | 65.7% | 75.1% | 2.30 |
+| **v4** | **6.47** | **67.5%** | **79.4%** | **2.13** |
+
+**By minutes left to landing (live, v4 vs v3):**
+
+| Minutes left | P50 error v4 (v3) | Within 5 min v4 | In range v4 (v3) |
 |---|---|---|---|
-| 0 – 15 | 2.89 | 89.6% | 77.8% |
-| 15 – 30 | 4.01 | 82.6% | 80.3% |
-| 30 – 60 | 4.70 | 78.3% | 82.4% |
-| 60 – 120 | 6.19 | 67.4% | 80.9% |
-| 120 – 240 | 10.11 | 45.7% | 78.2% |
-| 240 + | 18.45 | 25.0% | 76.5% |
+| 0 – 15 | 2.56 (2.67) | 91.9% | 79.9% (77.5%) |
+| 15 – 30 | 3.53 (3.63) | 84.2% | 80.3% (77.9%) |
+| 30 – 60 | 4.21 (4.39) | 78.8% | 81.2% (78.2%) |
+| 60 – 120 | 6.01 (6.38) | 64.1% | 79.1% (74.9%) |
+| 120 – 240 | 10.92 (11.49) | 39.4% | 77.0% (70.8%) |
+| 240 + | 21.19 (23.03) | 20.3% | 78.4% (64.2%) |
 
-**By feed:** adsb.lol 6.12 min, OpenSky 7.63 min. OpenSky positions are older (about 112 s vs 27 s) and only one test day came from it.
+**Range calibration:** the raw range catches too few answers. It is widened using shifts measured on the validation days, separately for each band of predicted minutes left (15/30/60/120/240). One shift for everything would over-cover short horizons and under-cover long ones.
 
-**Range calibration:** the raw range caught only 73% of answers. It is widened using shifts measured on the validation days, separately for each band of predicted minutes left (15/30/60/120/240). One shift for everything would over-cover short horizons and under-cover long ones.
+**Destination weather:** for planes heading into a thunderstorm, the error falls from 12.5 to 11.0 min, and the range catches the landing 73% of the time instead of 53%.
 
 ### Where it is weak
 
-- **Wrong destination guess** (about 4% of moments): error about 35 min, against 5 when the guess is right.
-- **Long flights:** more than 4 hours out, the error is about 18 min. Winds, routing and oceanic coverage gaps matter more than anything the model sees.
-- **Short history:** the first week of backfill had little destination history, so guesses there exist only for frequent callsigns.
-- **No weather yet.** Destination weather will be added once November's weather archive is published.
-- **Holding and diversions** aren't recognised yet. Those come with the anomaly work (Phase 6).
+- **Wrong destination guess** (about 4% of live moments): error about 36 min, against 5.3 when the guess is right.
+- **Long flights:** more than 4 hours out, the error is about 21 min live. Winds, routing and oceanic coverage gaps matter more than anything the model sees.
+- **Holding and diversions** aren't inputs; the anomaly rules flag them separately.
 
 ### Common-sense rules
 
-None are forced yet. The rule "further from the airport means landing later" was tested (v2) and dropped. It made the last 15 minutes worse (2.82 → 4.12 min), because planes often fly away from the runway while lining up to land. A destination-storm rule will be added with destination weather.
+**A thunderstorm at the destination never makes a landing predicted earlier.** Without a rule, 4.1% of moments with a storm came out earlier (worst −9.4 min). A monotone Huber P50, as in the pre-departure model, cost too much here (6.54 → 7.26). Instead, for a row with a storm, the model also predicts as if there were none and keeps the later of the two (`QuantileModel.floors`). That enforces the rule exactly, with no cost elsewhere, and the gates check it on every sampled row.
+
+The rule "further from the airport means landing later" was tested (v2) and dropped. It made the last 15 minutes worse (2.82 → 4.12 min), because planes often fly away from the runway while lining up to land. Snow has no rule: its effect was noise (47% of rows earlier, by 0.27 min on average).
 
 ### Tried and not used
 
@@ -154,7 +172,7 @@ Destination traffic (landings in the last hour vs normal, planes heading there) 
 
 ## Promotion gates
 
-A new version becomes champion only by passing `flows/evaluate_model.py`:
+A new version becomes a challenger only by passing `flows/evaluate_model.py`:
 
 1. It reloads from the registry and reproduces its logged score (±0.01 min).
 2. It beats both baselines.
@@ -165,13 +183,29 @@ A new version becomes champion only by passing `flows/evaluate_model.py`:
 7. Its inputs match what the live code sends (MLflow signature).
 8. It scores 10,000 rows in under 60 seconds.
 
-Both champions passed every gate (Nov 23, 2026). Pre-departure v3 failed rule 6: a later inbound plane made 9 of 4,847 flights earlier.
+**History:**
+
+| Model | Version | Outcome |
+|---|---|---|
+| Pre-departure | v3 | Failed rule 6: a later inbound plane made 9 of 4,847 flights earlier |
+| Pre-departure | v4 | Champion Nov 23 – Dec 9 |
+| Pre-departure | v5 | Champion Dec 9 – 27 (one more BTS month) |
+| Pre-departure | v6 | Champion since Dec 27 (October's BTS month) |
+| In-flight | v2 | Practice run of shadow mode; failed it as expected (last 15 min worse) |
+| In-flight | v3 | Champion Nov 23 – Dec 27 |
+| In-flight | v4 | Passed gates Dec 9 and 7 days of shadow mode; champion since Dec 27 |
 
 ## Retraining and rollback
 
-- **Pre-departure:** monthly, when a new BTS month is published. It is graded on the newest month.
-- **In-flight:** challengers also run in shadow mode for 7 days (scored live, not shown) before they can replace the champion. *(Phase 5.)*
-- **Rollback:** point the `champion` alias back at the previous version.
+- **Pre-departure:** monthly, when a new BTS month is published (`flows/monthly_refresh.py`, run on the laptop). It is graded on the newest 3 months, then released by hand.
+- **In-flight:** weekly (`.github/workflows/retrain-inflight.yml`, Mondays) once the champion's test days are 14+ days old. A version that passes the gates becomes the challenger and runs in shadow mode for 7 days: scored live, graded against real landings, not shown. It can replace the champion only if it beats it there too (`flows/shadow_check.py`).
+- **Release and rollback:** `flows/release.py --model M --version N` moves the `champion` alias (and remembers the previous one); `--rollback` moves it back.
+
+## Monitoring
+
+- **Live accuracy:** every evening, the day's in-flight predictions are graded against the landings tracking saw (`gold/inflight_live_scores`).
+- **Drift:** every evening, the day's live in-flight inputs are compared with training (PSI per input, `gold/inflight_drift`). Dec 14–26: no non-weather input above 0.2; weather inputs crossed it on 1–3 stormy days, as weather does.
+- **Freshness:** an hourly watchdog emails the owner if any pipeline output goes stale (`flows/watchdog.py`, runbooks in `docs/runbooks/`).
 
 ## Intended use and limits
 
@@ -186,4 +220,5 @@ Both champions passed every gate (Nov 23, 2026). Pre-departure v3 failed rule 6:
 - OpenSky Network (Schäfer et al., IPSN 2014), for research and education
 - adsb.lol (ODbL)
 - Iowa Environmental Mesonet (METAR archive)
+- NOAA Aviation Weather Center (live METAR)
 - OurAirports and OpenFlights
