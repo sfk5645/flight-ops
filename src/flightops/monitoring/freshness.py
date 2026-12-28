@@ -2,7 +2,7 @@
 GitHub email the owner) when any check fails.
 
 The 5-minute job can't report its own death, and the daily job's optional steps (grading,
-unusual-path flags) are allowed to fail without failing the job: without this, a stopped
+unusual-path flags, drift) are allowed to fail without failing the job: without this, a stopped
 pipeline is only noticed when someone happens to look. So every check looks at what a step
 *wrote*, not at whether a job ran:
 
@@ -126,6 +126,8 @@ def gather(lake: LakeStorage, now: datetime) -> Facts:
         "graded predictions": graded_key(expected),
         "live accuracy scores": scores_key(expected),
         "unusual-path flags": lake_key("silver", "track_anomalies", date=expected.isoformat()),
+        # monitoring/drift.py drift_key (not imported: it pulls in the model code)
+        "input drift": lake_key("gold", "inflight_drift", date=expected.isoformat()),
     }
     return Facts(
         now=now,

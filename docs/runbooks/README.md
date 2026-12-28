@@ -5,7 +5,7 @@ What to do when something breaks. Every watchdog failure links to one of these.
 | Symptom | Runbook |
 |---|---|
 | Watchdog: snapshots, predictions, flags or live weather stale | [pipeline-stale.md](pipeline-stale.md) |
-| Watchdog: a daily output missing (tracked flights, graded predictions, scores, path flags) | [daily-job.md](daily-job.md) |
+| Watchdog: a daily output missing (tracked flights, graded predictions, scores, path flags, drift) | [daily-job.md](daily-job.md) |
 | Watchdog: storage over 8 GB | [storage.md](storage.md) |
 | `retrain-inflight` run failed, shadow verdict, releasing or rolling back a model | [model-release.md](model-release.md) |
 | BTS published a new month | [monthly-bts.md](monthly-bts.md) |

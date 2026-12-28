@@ -16,7 +16,7 @@ from flightops.storage import LakeStorage
 
 RUNBOOKS = "https://github.com/sfk5645/flight-ops/blob/main/docs/runbooks/"
 DAILY_CHECKS = {"tracked flights", "graded predictions", "live accuracy scores",
-                "unusual-path flags"}  # fmt: skip
+                "unusual-path flags", "input drift"}  # fmt: skip
 
 
 def runbook(check: str) -> str:

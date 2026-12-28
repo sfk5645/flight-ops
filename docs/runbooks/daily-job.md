@@ -1,7 +1,7 @@
 # A daily output is missing
 
 The watchdog checks, after 21:00 UTC, that yesterday's daily job wrote: tracked flights, graded
-predictions, live accuracy scores and unusual-path flags.
+predictions, live accuracy scores, unusual-path flags and the input drift check.
 
 ## Check the run
 

@@ -12,6 +12,7 @@ import argparse
 import logging
 from datetime import UTC, date, datetime, timedelta
 
+import pandas as pd
 import pyarrow as pa
 
 from flightops.monitoring import drift
@@ -32,7 +33,10 @@ def main() -> None:
     if not keys:
         log.warning("no live input samples for %s: nothing to compare", day)
         return
-    current = lake.read_parquet_many(keys).to_pandas()
+    # one file at a time: an input can be stored as int64 in one hourly sample and double in
+    # another (all-null vs not), which Arrow refuses to concatenate. Until Dec 27 that error
+    # failed this step every day, unseen (continue-on-error); the watchdog now checks it
+    current = pd.concat([lake.read_parquet(k).to_pandas() for k in keys], ignore_index=True)
     ref = drift.reference(lake)
     result = drift.compare(ref.profile, current).assign(
         date=day, live_rows=len(current), reference_through=ref.newest_day
